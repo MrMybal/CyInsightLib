@@ -6,6 +6,9 @@ endif()
 find_package(CyInsightLib CONFIG REQUIRED)
 add_executable(consumer main.cpp)
 target_link_libraries(consumer PRIVATE CyInsightLib::CyInsightLib CyInsightLib::Trace)
+# This executable must link and run without the runtime, including in a shared install.
+add_executable(headers_only ../Disabled.cpp)
+target_link_libraries(headers_only PRIVATE CyInsightLib::Headers)
 get_target_property(runtime_type CyInsightLib::CyInsightLib TYPE)
 if(WIN32 AND runtime_type STREQUAL "SHARED_LIBRARY")
     add_custom_command(TARGET consumer POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different

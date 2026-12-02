@@ -11,6 +11,14 @@ option(CYINSIGHTLIB_INSTALL "Install CyInsightLib targets, headers, and CMake pa
 
 # Only the C++ standard library and the platform thread implementation are used.
 find_package(Threads REQUIRED)
+# Headers-only consumers can compile instrumentation out without linking a runtime.
+add_library(CyInsightHeaders INTERFACE)
+add_library(CyInsightLib::Headers ALIAS CyInsightHeaders)
+set_target_properties(CyInsightHeaders PROPERTIES EXPORT_NAME Headers)
+target_compile_features(CyInsightHeaders INTERFACE cxx_std_17)
+target_include_directories(CyInsightHeaders INTERFACE
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
 add_library(CyInsightLib src/CyInsight.cpp src/TraceWriter.cpp)
 add_library(CyInsightLib::CyInsightLib ALIAS CyInsightLib)
 add_library(CyInsightTrace STATIC src/TraceReader.cpp)
@@ -56,7 +64,7 @@ if(CYINSIGHTLIB_BUILD_TESTS)
         add_test(NAME CyInsightInstalledConsumer COMMAND ${CMAKE_COMMAND}
             "-DBINARY=${CMAKE_CURRENT_BINARY_DIR}" "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}"
             "-DGENERATOR=${CMAKE_GENERATOR}" "-DCOMPILER=${CMAKE_CXX_COMPILER}" "-DMAKE_PROGRAM=${CMAKE_MAKE_PROGRAM}"
-            "-DCONFIG=$<CONFIG>" "-DFLAGS=${CMAKE_CXX_FLAGS}" "-DLINK_FLAGS=${CMAKE_EXE_LINKER_FLAGS}" "-DRUNTIME=${CMAKE_MSVC_RUNTIME_LIBRARY}" -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/Install.cmake")
+            "-DENABLED_PACKAGE=${CYINSIGHTLIB_ENABLED}" "-DSHARED_RUNTIME=$<STREQUAL:${CYINSIGHTLIB_LIBRARY_TYPE},SHARED_LIBRARY>" "-DCONFIG=$<CONFIG>" "-DFLAGS=${CMAKE_CXX_FLAGS}" "-DLINK_FLAGS=${CMAKE_EXE_LINKER_FLAGS}" "-DRUNTIME=${CMAKE_MSVC_RUNTIME_LIBRARY}" -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/Install.cmake")
     endif()
 endif()
 if(CYINSIGHTLIB_BUILD_EXAMPLE)
@@ -72,7 +80,7 @@ if(CYINSIGHTLIB_BUILD_BENCHMARK)
     target_compile_definitions(CyInsightBenchmarkDisabled PRIVATE CYINSIGHTLIB_ENABLED=0)
 endif()
 if(CYINSIGHTLIB_INSTALL)
-    install(TARGETS CyInsightLib CyInsightTrace EXPORT CyInsightLibTargets
+    install(TARGETS CyInsightLib CyInsightTrace CyInsightHeaders EXPORT CyInsightLibTargets
         ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
         LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
         RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
