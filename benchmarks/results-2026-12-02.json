@@ -1,0 +1,372 @@
+{
+  "date": "2026-12-02",
+  "cpu": "AMD Ryzen 9 7900X, 12 cores / 24 logical processors",
+  "standard": "C++17",
+  "batch": 2048,
+  "samples": 101,
+  "warmup_batches": 5,
+  "producer_threads": 1,
+  "unit": "ns per macro, baseline subtracted",
+  "exit_checks": [
+    "trace drops == 0",
+    "live drops == 0",
+    "pending metrics after Stop == 0",
+    "collector error empty"
+  ],
+  "platforms": {
+    "Windows x64": {
+      "compiler": "Clang 18.1.8 (clang-cl), MSVC STL 14.40",
+      "flags": "Release /O2 /Ob2 /DNDEBUG",
+      "modes": {
+        "manual": {
+          "metadata": [
+            "# enabled=1, inactive=0, background=0, file=0, batch=2048, samples=101",
+            "# events=868352, dropped=0, error="
+          ],
+          "measurements": [
+            {
+              "macro": "scope",
+              "raw_median_ns": 59.912,
+              "increment_median_ns": 59.668,
+              "increment_p95_ns": 66.26
+            },
+            {
+              "macro": "marker",
+              "raw_median_ns": 33.984,
+              "increment_median_ns": 33.74,
+              "increment_p95_ns": 35.254
+            },
+            {
+              "macro": "counter_add",
+              "raw_median_ns": 37.646,
+              "increment_median_ns": 37.402,
+              "increment_p95_ns": 41.895
+            },
+            {
+              "macro": "log_short",
+              "raw_median_ns": 34.375,
+              "increment_median_ns": 34.18,
+              "increment_p95_ns": 36.035
+            }
+          ]
+        },
+        "background": {
+          "metadata": [
+            "# enabled=1, inactive=0, background=1, file=0, batch=2048, samples=101",
+            "# events=868352, dropped=0, error="
+          ],
+          "measurements": [
+            {
+              "macro": "scope",
+              "raw_median_ns": 59.57,
+              "increment_median_ns": 59.375,
+              "increment_p95_ns": 67.48
+            },
+            {
+              "macro": "marker",
+              "raw_median_ns": 34.18,
+              "increment_median_ns": 33.984,
+              "increment_p95_ns": 35.938
+            },
+            {
+              "macro": "counter_add",
+              "raw_median_ns": 38.135,
+              "increment_median_ns": 37.939,
+              "increment_p95_ns": 39.893
+            },
+            {
+              "macro": "log_short",
+              "raw_median_ns": 34.424,
+              "increment_median_ns": 34.18,
+              "increment_p95_ns": 36.23
+            }
+          ]
+        },
+        "file": {
+          "metadata": [
+            "# enabled=1, inactive=0, background=0, file=1, batch=2048, samples=101",
+            "# events=868352, dropped=0, error="
+          ],
+          "measurements": [
+            {
+              "macro": "scope",
+              "raw_median_ns": 60.498,
+              "increment_median_ns": 60.303,
+              "increment_p95_ns": 71.191
+            },
+            {
+              "macro": "marker",
+              "raw_median_ns": 34.082,
+              "increment_median_ns": 33.838,
+              "increment_p95_ns": 37.451
+            },
+            {
+              "macro": "counter_add",
+              "raw_median_ns": 39.062,
+              "increment_median_ns": 38.867,
+              "increment_p95_ns": 49.316
+            },
+            {
+              "macro": "log_short",
+              "raw_median_ns": 49.805,
+              "increment_median_ns": 49.561,
+              "increment_p95_ns": 74.902
+            }
+          ]
+        },
+        "inactive": {
+          "metadata": [
+            "# enabled=1, inactive=1, background=0, file=0, batch=2048, samples=101",
+            "# events=0, dropped=0, error="
+          ],
+          "measurements": [
+            {
+              "macro": "scope",
+              "raw_median_ns": 5.664,
+              "increment_median_ns": 5.518,
+              "increment_p95_ns": 5.566
+            },
+            {
+              "macro": "marker",
+              "raw_median_ns": 4.785,
+              "increment_median_ns": 4.59,
+              "increment_p95_ns": 4.639
+            },
+            {
+              "macro": "counter_add",
+              "raw_median_ns": 4.395,
+              "increment_median_ns": 4.199,
+              "increment_p95_ns": 4.248
+            },
+            {
+              "macro": "log_short",
+              "raw_median_ns": 4.395,
+              "increment_median_ns": 4.199,
+              "increment_p95_ns": 4.199
+            }
+          ]
+        },
+        "disabled": {
+          "metadata": [
+            "# enabled=0, inactive=0, background=0, file=0, batch=2048, samples=101"
+          ],
+          "measurements": [
+            {
+              "macro": "scope",
+              "raw_median_ns": 0.195,
+              "increment_median_ns": 0.0,
+              "increment_p95_ns": 0.0
+            },
+            {
+              "macro": "marker",
+              "raw_median_ns": 0.195,
+              "increment_median_ns": 0.0,
+              "increment_p95_ns": 0.0
+            },
+            {
+              "macro": "counter_add",
+              "raw_median_ns": 0.195,
+              "increment_median_ns": 0.0,
+              "increment_p95_ns": 0.0
+            },
+            {
+              "macro": "log_short",
+              "raw_median_ns": 0.195,
+              "increment_median_ns": 0.0,
+              "increment_p95_ns": 0.049
+            }
+          ]
+        }
+      },
+      "disabled_proof": {
+        "object": "build\\CyInsightLib-clang\\CMakeFiles\\CyInsightBenchmarkDisabled.dir\\benchmarks\\Benchmark.cpp.obj",
+        "identical_to_baseline": {
+          "CyBenchScope": true,
+          "CyBenchMarker": true,
+          "CyBenchCounter": true,
+          "CyBenchLog": true
+        },
+        "runtime_references": false,
+        "instrumentation_metadata": false,
+        "baseline_instruction_count": 19
+      }
+    },
+    "Linux x64 / Ubuntu 24.04 / WSL2": {
+      "compiler": "Clang 18.1.3, libstdc++ 13",
+      "flags": "Release -O3 -DNDEBUG",
+      "modes": {
+        "manual": {
+          "metadata": [
+            "# enabled=1, inactive=0, background=0, file=0, batch=2048, samples=101",
+            "# events=868352, dropped=0, error="
+          ],
+          "measurements": [
+            {
+              "macro": "scope",
+              "raw_median_ns": 45.364,
+              "increment_median_ns": 45.122,
+              "increment_p95_ns": 51.824
+            },
+            {
+              "macro": "marker",
+              "raw_median_ns": 22.925,
+              "increment_median_ns": 22.73,
+              "increment_p95_ns": 26.082
+            },
+            {
+              "macro": "counter_add",
+              "raw_median_ns": 25.645,
+              "increment_median_ns": 25.402,
+              "increment_p95_ns": 28.608
+            },
+            {
+              "macro": "log_short",
+              "raw_median_ns": 29.871,
+              "increment_median_ns": 29.676,
+              "increment_p95_ns": 34.484
+            }
+          ]
+        },
+        "background": {
+          "metadata": [
+            "# enabled=1, inactive=0, background=1, file=0, batch=2048, samples=101",
+            "# events=868352, dropped=0, error="
+          ],
+          "measurements": [
+            {
+              "macro": "scope",
+              "raw_median_ns": 45.024,
+              "increment_median_ns": 44.782,
+              "increment_p95_ns": 58.284
+            },
+            {
+              "macro": "marker",
+              "raw_median_ns": 22.974,
+              "increment_median_ns": 22.779,
+              "increment_p95_ns": 25.451
+            },
+            {
+              "macro": "counter_add",
+              "raw_median_ns": 25.839,
+              "increment_median_ns": 25.645,
+              "increment_p95_ns": 31.23
+            },
+            {
+              "macro": "log_short",
+              "raw_median_ns": 30.308,
+              "increment_median_ns": 30.065,
+              "increment_p95_ns": 35.796
+            }
+          ]
+        },
+        "file": {
+          "metadata": [
+            "# enabled=1, inactive=0, background=0, file=1, batch=2048, samples=101",
+            "# events=868352, dropped=0, error="
+          ],
+          "measurements": [
+            {
+              "macro": "scope",
+              "raw_median_ns": 47.096,
+              "increment_median_ns": 46.901,
+              "increment_p95_ns": 60.421
+            },
+            {
+              "macro": "marker",
+              "raw_median_ns": 28.092,
+              "increment_median_ns": 27.897,
+              "increment_p95_ns": 49.311
+            },
+            {
+              "macro": "counter_add",
+              "raw_median_ns": 80.678,
+              "increment_median_ns": 80.435,
+              "increment_p95_ns": 106.312
+            },
+            {
+              "macro": "log_short",
+              "raw_median_ns": 102.513,
+              "increment_median_ns": 102.318,
+              "increment_p95_ns": 132.936
+            }
+          ]
+        },
+        "inactive": {
+          "metadata": [
+            "# enabled=1, inactive=1, background=0, file=0, batch=2048, samples=101",
+            "# events=0, dropped=0, error="
+          ],
+          "measurements": [
+            {
+              "macro": "scope",
+              "raw_median_ns": 3.262,
+              "increment_median_ns": 3.115,
+              "increment_p95_ns": 3.262
+            },
+            {
+              "macro": "marker",
+              "raw_median_ns": 2.531,
+              "increment_median_ns": 2.337,
+              "increment_p95_ns": 2.872
+            },
+            {
+              "macro": "counter_add",
+              "raw_median_ns": 2.531,
+              "increment_median_ns": 2.336,
+              "increment_p95_ns": 2.386
+            },
+            {
+              "macro": "log_short",
+              "raw_median_ns": 3.115,
+              "increment_median_ns": 2.92,
+              "increment_p95_ns": 4.089
+            }
+          ]
+        },
+        "disabled": {
+          "metadata": [
+            "# enabled=0, inactive=0, background=0, file=0, batch=2048, samples=101"
+          ],
+          "measurements": [
+            {
+              "macro": "scope",
+              "raw_median_ns": 0.195,
+              "increment_median_ns": 0.0,
+              "increment_p95_ns": 0.0
+            },
+            {
+              "macro": "marker",
+              "raw_median_ns": 0.195,
+              "increment_median_ns": 0.0,
+              "increment_p95_ns": 0.0
+            },
+            {
+              "macro": "counter_add",
+              "raw_median_ns": 0.195,
+              "increment_median_ns": 0.0,
+              "increment_p95_ns": 0.0
+            },
+            {
+              "macro": "log_short",
+              "raw_median_ns": 0.195,
+              "increment_median_ns": 0.0,
+              "increment_p95_ns": 0.0
+            }
+          ]
+        }
+      },
+      "disabled_proof": {
+        "object": "build/CyInsightLib-linux/CMakeFiles/CyInsightBenchmarkDisabled.dir/benchmarks/Benchmark.cpp.o",
+        "identical_to_baseline": {
+          "CyBenchScope": true,
+          "CyBenchMarker": true,
+          "CyBenchCounter": true,
+          "CyBenchLog": true
+        },
+        "runtime_references": false,
+        "instrumentation_metadata": false,
+        "baseline_instruction_count": 19
+      }
+    }
+  }
+}

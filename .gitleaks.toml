@@ -1,0 +1,3 @@
+title = "CyInsightLib publication checks"
+[extend]
+useDefault = true

@@ -1,0 +1,13 @@
+cmake_minimum_required(VERSION 3.21)
+project(CyInsightInstalledConsumer LANGUAGES CXX)
+if(DEFINED CYI_TEST_COMPILER_HELPER)
+    include("${CYI_TEST_COMPILER_HELPER}")
+endif()
+find_package(CyInsightLib CONFIG REQUIRED)
+add_executable(consumer main.cpp)
+target_link_libraries(consumer PRIVATE CyInsightLib::CyInsightLib CyInsightLib::Trace)
+get_target_property(runtime_type CyInsightLib::CyInsightLib TYPE)
+if(WIN32 AND runtime_type STREQUAL "SHARED_LIBRARY")
+    add_custom_command(TARGET consumer POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        $<TARGET_FILE:CyInsightLib::CyInsightLib> $<TARGET_FILE_DIR:consumer>)
+endif()
