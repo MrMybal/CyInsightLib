@@ -39,6 +39,30 @@ constituent pas une preuve formelle du comportement interne de chaque OS.
 Le contrôle du premier accès Windows évite notamment de demander paresseusement
 un état CRT à `_errno()` dans un thread natif.
 
+## Guide et exemple avec plusieurs modules
+
+Le [guide d'intégration](docs/Integration.md) s'appuie sur le projet exécutable
+`examples/multi_module` : deux DLL / bibliothèques partagées et une application,
+avec un appel de B vers A et une session créée uniquement par l'application.
+
+- Windows x64, Clang : suites statique et partagée, **3/3 tests chacune**.
+- Linux x64 / WSL, Clang : suite partagée, **3/3 tests**.
+- Le test du package partagé configure, construit et exécute cet exemple dans
+  deux modes : trace ON et OFF, à partir de la **même installation** du runtime.
+- ON vérifie à chaque image que les portées `Application/Update`, `ModuleA/Work`
+  et `ModuleB/Work` arrivent dans la session hôte sans perte déclarée ; le calcul
+  retourne le même résultat attendu dans les deux modes.
+- `dumpbin /DEPENDENTS` sous Windows et `readelf -d` sous Linux confirment la
+  dépendance au runtime des trois binaires en mode ON et son absence en mode OFF.
+  Une seule DLL du runtime est déployée dans le répertoire ON sous Windows.
+- Le programme `headers_only` du package installé exécute toutes les macros
+  coupées sans lier le runtime ni résoudre les symboles utilisés dans leurs
+  arguments. Le mode OFF de l'exemple ne crée pas de fichier de trace.
+
+Ce nouveau cas multi-module n'a pas été exécuté sous macOS ou Android.
+La configuration multi-configuration Debug/Release décrite dans le guide et la
+nouvelle matrice CI n'ont pas été exécutées dans cette validation locale.
+
 ## Intégration dans CyInsight
 
 Les résultats de cette section concernent l'application

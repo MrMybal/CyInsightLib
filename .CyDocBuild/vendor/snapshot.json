@@ -1,0 +1,10 @@
+{
+  "repository": "https://github.com/MrMybal/CyDoc.git",
+  "revision": "9837f815cdaa67e3206f68e15d04f4700f040dbf",
+  "version": "0.2.0",
+  "distribution": "official npm pack archive, unmodified",
+  "sha256": {
+    "cydoc-0.2.0.tgz": "51ed2a5df1290a50ac8ec21db454637ebdea8c2225cb90376d19431580431628",
+    "LICENSE": "60aaa0ed2087332acbaee219c088240f5ddda7e7fe393ad5c162b8c617e62bf0"
+  }
+}
