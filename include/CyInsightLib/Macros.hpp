@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <string_view>
 #include <type_traits>
 
 #ifndef CYINSIGHTLIB_ENABLED
@@ -35,11 +36,13 @@ enum class Kind : std::uint16_t {
     ThreadName,
     GpuZone,
     Log,
-    Custom
+    Custom,
+    TrackRun,  // one run of a logical track on a thread (enter -> leave)
+    ScopeError // explicit scope or track misuse recorded in the capture
 };
 enum class NumericType : std::uint8_t { Int64, UInt64, Double };
 enum class Level : std::uint8_t { Trace, Debug, Info, Warning, Error };
-enum EventFlags : std::uint16_t { TextTruncated = 1, UnalignedGpu = 2 };
+enum EventFlags : std::uint16_t { TextTruncated = 1, UnalignedGpu = 2, UnknownSuspension = 4 };
 
 struct Number {
     NumericType type = NumericType::Int64;
@@ -119,6 +122,7 @@ class CYINSIGHTLIB_API Scope {
     const Site *site_;
     std::uint64_t generation_ = 0, start_ = 0, frame_ = NoFrame, identity_ = 0, parent_ = 0;
     std::uint32_t depth_ = 0;
+    std::uint32_t context_ = 0; // thread or track tag; occupies former padding, size is unchanged
 };
 CYINSIGHTLIB_API void MetricValue(const Site *, Kind, Number) noexcept;
 CYINSIGHTLIB_API void FrameBegin(std::uint64_t) noexcept;
@@ -130,6 +134,98 @@ CYINSIGHTLIB_API void GpuZone(const Site *, const GpuQueue *, std::uint64_t fram
 CYINSIGHTLIB_API void Log(const Site *, Level, const char *message, const EventType * = nullptr,
                           Bytes = {}) noexcept;
 CYINSIGHTLIB_API void Custom(const Site *, const EventType *, Bytes) noexcept;
+
+// ---------------------------------------------------------------------------
+// Runtime-created sites, explicit scopes and logical tracks (script VMs,
+// coroutines, async tasks, latent graph nodes). Use the inline wrappers below:
+// they become no-ops when CYINSIGHTLIB_ENABLED=0 and need no runtime link.
+enum class ScopeErrorCode : std::uint16_t {
+    EndNotCurrent = 1,      // stale, duplicate or unrelated end: ignored, state unchanged
+    UnclosedChildren = 2,   // an ancestor ended: its open descendants were discarded
+    WrongContext = 3,       // the scope was opened on another thread or track: ignored
+    TrackBusy = 4,          // TrackEnter refused: the track is already entered
+    TrackNotCurrent = 5,    // TrackLeave refused: not the current track of this thread
+    TrackDestroyedOpen = 6, // a track was destroyed with open scopes
+};
+inline constexpr std::size_t MaxSiteText = 1024;       // bytes per MakeSite string
+inline constexpr std::size_t MaxTrackName = 256;       // longer names are truncated (UTF-8 safe)
+inline constexpr std::uint32_t VerifiedScopeDepth = 64; // nesting depth with exact end verification
+inline constexpr std::size_t DefaultDynamicSiteLimit = 262144;
+struct SiteDesc {
+    std::string_view name, file;
+    std::uint32_t line = 0;
+    std::string_view category, unit;
+    NumericType numeric = NumericType::Int64;
+};
+class Track; // opaque logical track, independent of system threads and sessions
+
+namespace detail {
+struct ScopeState {
+    const Site *site = nullptr;
+    std::uint64_t generation = 0, start = 0, frame = NoFrame, identity = 0, parent = 0, suspended = 0;
+    std::uint32_t depth = 0, context = 0;
+};
+CYINSIGHTLIB_API const Site *MakeSite(const SiteDesc &) noexcept;
+CYINSIGHTLIB_API void SetDynamicSiteLimit(std::size_t) noexcept;
+CYINSIGHTLIB_API ScopeState ScopeBegin(const Site *) noexcept;
+CYINSIGHTLIB_API void ScopeEnd(const ScopeState &) noexcept;
+CYINSIGHTLIB_API Track *TrackCreate(std::string_view name) noexcept;
+CYINSIGHTLIB_API void TrackDestroy(Track *) noexcept;
+CYINSIGHTLIB_API bool TrackEnter(Track *) noexcept;
+CYINSIGHTLIB_API void TrackLeave(Track *) noexcept;
+} // namespace detail
+
+// Distinct inline namespaces keep ON and OFF modules free of ODR conflicts.
+#if CYINSIGHTLIB_ENABLED
+inline namespace instrumented {
+inline constexpr bool Enabled = true;
+// Trivially copyable record of an open explicit scope; store it in the VM frame.
+using ScopeToken = detail::ScopeState;
+// Copies the strings; the returned Site stays valid until the process ends.
+// The same (category, name, file, line, unit, type) returns the same Site.
+// Returns nullptr for an empty name, a NUL byte, a string over MaxSiteText or
+// when the dynamic site limit is reached. Not for hot paths: it locks.
+inline const Site *MakeSite(const SiteDesc &desc) noexcept { return detail::MakeSite(desc); }
+inline const Site *MakeSite(std::string_view name, std::string_view file = {}, std::uint32_t line = 0,
+                            std::string_view category = {}) noexcept {
+    SiteDesc desc;
+    desc.name = name;
+    desc.file = file;
+    desc.line = line;
+    desc.category = category;
+    return detail::MakeSite(desc);
+}
+inline void SetDynamicSiteLimit(std::size_t sites) noexcept { detail::SetDynamicSiteLimit(sites); }
+inline ScopeToken ScopeBegin(const Site *site) noexcept { return detail::ScopeBegin(site); }
+inline void ScopeEnd(const ScopeToken &token) noexcept { detail::ScopeEnd(token); }
+// Allocates; usable without a session. Returns nullptr on allocation failure.
+inline Track *TrackCreate(std::string_view name) noexcept { return detail::TrackCreate(name); }
+// Leaves the track first when the calling thread is inside it; deferred while
+// another thread is inside it. The pointer must not be used afterwards.
+inline void TrackDestroy(Track *track) noexcept { detail::TrackDestroy(track); }
+// Resume: scopes opened on the track continue, possibly on another thread.
+inline bool TrackEnter(Track *track) noexcept { return detail::TrackEnter(track); }
+// Suspend: open scopes of the track stay open; the thread returns to its previous context.
+inline void TrackLeave(Track *track) noexcept { detail::TrackLeave(track); }
+} // namespace instrumented
+#else
+inline namespace compiled_out {
+inline constexpr bool Enabled = false;
+struct ScopeToken {};
+inline const Site *MakeSite(const SiteDesc &) noexcept { return nullptr; }
+inline const Site *MakeSite(std::string_view, std::string_view = {}, std::uint32_t = 0,
+                            std::string_view = {}) noexcept {
+    return nullptr;
+}
+inline void SetDynamicSiteLimit(std::size_t) noexcept {}
+inline ScopeToken ScopeBegin(const Site *) noexcept { return {}; }
+inline void ScopeEnd(const ScopeToken &) noexcept {}
+inline Track *TrackCreate(std::string_view) noexcept { return nullptr; }
+inline void TrackDestroy(Track *) noexcept {}
+inline bool TrackEnter(Track *) noexcept { return false; }
+inline void TrackLeave(Track *) noexcept {}
+} // namespace compiled_out
+#endif
 
 namespace detail {
 template <Kind K, NumericType T, class V> inline void CounterMetric(const Metric<T> &metric, V value) noexcept {

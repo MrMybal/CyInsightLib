@@ -25,6 +25,23 @@ extern "C" CYI_NOINLINE void CyBenchScope(unsigned count) {
         benchmark_sink = benchmark_sink + 1;
     }
 }
+// Runtime-created site and track, as a script VM would hold them.
+const cyi::Site *bench_site = nullptr;
+cyi::Track *bench_track = nullptr;
+extern "C" CYI_NOINLINE void CyBenchExplicit(unsigned count) {
+    for (unsigned i = 0; i < count; ++i) {
+        const auto token = cyi::ScopeBegin(bench_site);
+        benchmark_sink = benchmark_sink + 1;
+        cyi::ScopeEnd(token);
+    }
+}
+extern "C" CYI_NOINLINE void CyBenchTrackSwitch(unsigned count) {
+    for (unsigned i = 0; i < count; ++i) {
+        cyi::TrackEnter(bench_track);
+        benchmark_sink = benchmark_sink + 1;
+        cyi::TrackLeave(bench_track);
+    }
+}
 extern "C" CYI_NOINLINE void CyBenchMarker(unsigned count) {
     for (unsigned i = 0; i < count; ++i) {
         CYI_EVENT("bench");
@@ -52,15 +69,20 @@ double Time(void (*fn)(unsigned)) {
     const auto b = Clock::now();
     return std::chrono::duration<double, std::nano>(b - a).count() / batch;
 }
-void Measure(const char *name, void (*fn)(unsigned)
+void Measure(const char *name, void (*fn)(unsigned), bool in_track
 #if CYINSIGHTLIB_ENABLED
-                                   ,
+             ,
              cyi::Session *session
 #endif
 ) {
     std::vector<double> raw, delta;
     for (unsigned i = 0; i < samples + 5; ++i) {
+        // "track_*" probes run inside an entered logical track (a resumed coroutine).
+        if (in_track)
+            cyi::TrackEnter(bench_track);
         const auto base = Time(CyBenchBaseline), cost = Time(fn);
+        if (in_track)
+            cyi::TrackLeave(bench_track);
 #if CYINSIGHTLIB_ENABLED
         if (session)
             session->Pump();
@@ -90,6 +112,8 @@ int main(int argc, char **argv) {
         else
             return 2;
     }
+    bench_site = cyi::MakeSite("bench explicit", "bench.cys", 1, "Bench");
+    bench_track = cyi::TrackCreate("bench coroutine");
 #if CYINSIGHTLIB_ENABLED
     cyi::Session session;
     std::string error;
@@ -110,12 +134,20 @@ int main(int argc, char **argv) {
               << ", inactive=" << inactive << ", background=" << background << ", file=" << (!file.empty())
               << ", batch=" << batch << ", samples=" << samples << "\n";
     std::cout << "macro,raw_median_ns,increment_median_ns,increment_p95_ns\n";
-    for (const auto &item :
-         std::vector<std::pair<const char *, void (*)(unsigned)>>{{"scope", CyBenchScope},
-                                                                  {"marker", CyBenchMarker},
-                                                                  {"counter_add", CyBenchCounter},
-                                                                  {"log_short", CyBenchLog}}) {
-        Measure(item.first, item.second
+    struct Probe {
+        const char *name;
+        void (*fn)(unsigned);
+        bool in_track;
+    };
+    for (const auto &item : std::vector<Probe>{{"scope", CyBenchScope, false},
+                                               {"explicit_scope", CyBenchExplicit, false},
+                                               {"track_scope", CyBenchScope, true},
+                                               {"track_explicit_scope", CyBenchExplicit, true},
+                                               {"track_enter_leave", CyBenchTrackSwitch, false},
+                                               {"marker", CyBenchMarker, false},
+                                               {"counter_add", CyBenchCounter, false},
+                                               {"log_short", CyBenchLog, false}}) {
+        Measure(item.name, item.fn, item.in_track
 #if CYINSIGHTLIB_ENABLED
                 ,
                 inactive ? nullptr : &session
@@ -124,10 +156,15 @@ int main(int argc, char **argv) {
     }
 #if CYINSIGHTLIB_ENABLED
     session.Stop();
+    cyi::TrackDestroy(bench_track);
     auto snapshot = session.Read();
     std::cout << "# events=" << snapshot.events << ", dropped=" << snapshot.dropped
               << ", live_dropped=" << snapshot.live_dropped << ", pending_metrics=" << snapshot.pending_metrics << ", error=" << snapshot.error << "\n";
-    return snapshot.dropped || snapshot.live_dropped || snapshot.pending_metrics || !snapshot.error.empty() ? 3 : 0;
+    std::cout << "# scope_errors=" << snapshot.scope_errors << "\n";
+    return snapshot.dropped || snapshot.live_dropped || snapshot.pending_metrics || snapshot.scope_errors ||
+                   !snapshot.error.empty()
+               ? 3
+               : 0;
 #else
     return benchmark_sink ? 0 : 1;
 #endif

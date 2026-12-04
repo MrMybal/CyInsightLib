@@ -6,13 +6,16 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <new>
 #include <queue>
 #include <set>
+#include <string_view>
 #include <thread>
 #include <tuple>
+#include <unordered_set>
 #if CYI_HAS_EXCEPTIONS
 #include <exception>
 #endif
@@ -28,7 +31,21 @@
 #include <time.h>
 #endif
 
+#if defined(_MSC_VER) && !defined(__clang__)
+#define CYI_INLINE __forceinline
+#define CYI_COLD __declspec(noinline)
+#else
+#define CYI_INLINE inline __attribute__((always_inline))
+#define CYI_COLD __attribute__((noinline, cold))
+#endif
+
 namespace cyi {
+namespace detail {
+// Verified open-scope slot: identity for end checks, track suspension at begin.
+struct OpenSlot {
+    std::uint64_t identity, suspended;
+};
+} // namespace detail
 namespace {
 static_assert(sizeof(double) == 8 && std::numeric_limits<double>::is_iec559, "IEEE-754 binary64 required");
 static_assert(std::atomic<std::uint64_t>::is_always_lock_free,
@@ -135,7 +152,35 @@ struct alignas(64) Ring {
     // Immutable pointers after Session::Start.
     alignas(64) std::unique_ptr<detail::Header[]> events;
     std::unique_ptr<std::uint8_t[]> payloads;
+    std::uint32_t tag = 0; // thread context tag for scope ownership checks
+    // Producer-only: identities of open scopes on this thread, by depth.
+    alignas(64) detail::OpenSlot open[VerifiedScopeDepth]{};
 };
+
+// Process-wide registry of runtime-created sites. Never destroyed: a Site it
+// returns stays valid for the life of the process, across sessions.
+struct SiteRecord {
+    Site site;
+    const char *category;
+};
+struct SiteRegistry {
+    std::mutex mutex;
+    std::unordered_set<std::string> strings; // interned, node addresses are stable
+    std::unordered_map<std::string, const SiteRecord *> by_key;
+    std::unordered_map<const Site *, const char *> categories;
+    std::deque<SiteRecord> records; // push_back keeps element addresses
+    std::size_t limit = DefaultDynamicSiteLimit;
+    std::atomic<std::uint64_t> count{0}, bytes{0}, rejected{0};
+};
+std::atomic<SiteRegistry *> registry_instance{nullptr};
+SiteRegistry *Registry() noexcept {
+    static SiteRegistry *const instance = [] {
+        auto *r = new (std::nothrow) SiteRegistry();
+        registry_instance.store(r, std::memory_order_release);
+        return r;
+    }();
+    return instance;
+}
 
 inline constexpr std::size_t ReaderStripes = 64;
 struct alignas(64) ReaderStripe {
@@ -157,8 +202,18 @@ struct Runtime {
     std::condition_variable wake_cv;
     Snapshot snapshot;
     std::array<char, 256> error{};
-    std::map<std::pair<std::uint64_t, std::uint32_t>, ScopeStats> latest;
-    std::map<std::tuple<std::uint64_t, std::uint64_t, std::uint32_t>, ScopeStats> frame_scopes;
+    // Keys start with the file track ID (0 = system thread scopes).
+    using ScopeKey = std::tuple<std::uint64_t, std::uint64_t, std::uint32_t>; // track, site, thread
+    std::map<ScopeKey, ScopeStats> latest;
+    std::map<std::tuple<std::uint64_t, std::uint64_t, std::uint64_t, std::uint32_t>, ScopeStats>
+        frame_scopes; // frame, track, site, thread
+    std::map<std::uint64_t, TrackStats> tracks;
+    // Destroyed tracks: in-flight events may still arrive during the next pass.
+    std::map<std::uint64_t, std::uint64_t> retiring; // file track ID -> collection pass
+    std::deque<ScopeErrorInfo> recent_errors;
+    std::uint64_t scope_errors = 0, retired_tracks = 0, pass = 0;
+    std::uint64_t last_pub_dynamic = 0, last_pub_rejected = 0;
+    static constexpr std::size_t RecentErrors = 32;
     std::map<std::uint64_t, FrameStats> frames;
     std::map<std::uint64_t, ValueStats> values;
     struct PendingMetric {
@@ -202,6 +257,38 @@ struct Runtime {
             n += rings[i].dropped.load(std::memory_order_relaxed);
         return n;
     }
+    static std::uint64_t SaturatingAdd(std::uint64_t a, std::uint64_t b) noexcept {
+        return b > UINT64_MAX - a ? UINT64_MAX : a + b;
+    }
+    static void Merge(ScopeStats &into, const ScopeStats &from) {
+        if (!into.count) {
+            into = from;
+            return;
+        }
+        into.count = SaturatingAdd(into.count, from.count);
+        into.total_ns = SaturatingAdd(into.total_ns, from.total_ns);
+        into.suspended_total_ns = SaturatingAdd(into.suspended_total_ns, from.suspended_total_ns);
+        into.min_ns = std::min(into.min_ns, from.min_ns);
+        into.max_ns = std::max(into.max_ns, from.max_ns);
+        into.last_ns = from.last_ns;
+        into.suspended_last_ns = from.suspended_last_ns;
+        into.thread = from.thread;
+        into.frame = from.frame;
+    }
+    std::uint64_t LiveTrack(std::uint64_t id) const noexcept {
+        return id && retiring.count(id) ? RetiredTracks : id;
+    }
+    void TrackDefined(std::uint64_t id) {
+        if (!config.live || !id || retiring.count(id))
+            return;
+        auto &t = tracks[id];
+        if (!t.track) {
+            t.track = id;
+            if (const auto *info = writer.FindTrack(id))
+                t.name = info->name;
+            live_dirty = true;
+        }
+    }
     void Live(const TraceEvent &e) {
         if (!config.live)
             return;
@@ -210,29 +297,61 @@ struct Runtime {
             if (sit == writer.Sites().end())
                 return;
             const auto &site = sit->second;
+            const auto track = LiveTrack(e.track);
+            // A logical track scope may end on any thread: aggregate per track.
+            const auto thread = track ? 0u : e.thread;
             auto accumulate = [&](ScopeStats &s) {
                 if (s.count == 0) {
                     s.site = e.site;
-                    s.thread = e.thread;
+                    s.track = track;
                     s.name = site.name;
                     s.file = site.file;
                     s.line = site.line;
+                    s.category = site.category;
                 }
+                s.thread = e.thread;
                 s.frame = e.frame;
                 const auto duration = e.end_ns - e.timestamp_ns;
                 ++s.count;
                 s.last_ns = duration;
-                s.total_ns = duration > UINT64_MAX - s.total_ns ? UINT64_MAX : s.total_ns + duration;
+                s.total_ns = SaturatingAdd(s.total_ns, duration);
                 s.min_ns = std::min(s.min_ns, duration);
                 s.max_ns = std::max(s.max_ns, duration);
+                s.suspended_last_ns = e.suspended_ns;
+                s.suspended_total_ns = SaturatingAdd(s.suspended_total_ns, e.suspended_ns);
             };
-            accumulate(latest[{e.site, e.thread}]);
+            accumulate(latest[ScopeKey{track, e.site, thread}]);
             if (e.frame != NoFrame) {
                 if (frames.empty() || e.frame >= frames.begin()->first)
-                    accumulate(frame_scopes[{e.frame, e.site, e.thread}]);
+                    accumulate(frame_scopes[{e.frame, track, e.site, thread}]);
                 else
                     ++history_misses;
             }
+            live_dirty = true;
+        } else if (e.kind == Kind::TrackRun) {
+            if (LiveTrack(e.track) == RetiredTracks)
+                return;
+            TrackDefined(e.track);
+            auto &t = tracks[e.track];
+            t.thread = e.thread;
+            ++t.runs;
+            t.run_total_ns = SaturatingAdd(t.run_total_ns, e.end_ns - e.timestamp_ns);
+            t.suspended_total_ns = SaturatingAdd(t.suspended_total_ns, e.suspended_ns);
+            t.last_run_end_ns = e.end_ns;
+            live_dirty = true;
+        } else if (e.kind == Kind::ScopeError) {
+            ++scope_errors;
+            ScopeErrorInfo info;
+            info.code = e.ErrorCode();
+            info.count = e.ErrorCount();
+            info.site = e.site;
+            info.track = LiveTrack(e.track);
+            info.thread = e.thread;
+            info.timestamp_ns = e.timestamp_ns;
+            info.message = e.text;
+            recent_errors.push_front(std::move(info));
+            if (recent_errors.size() > RecentErrors)
+                recent_errors.pop_back();
             live_dirty = true;
         } else if (e.kind == Kind::FrameBegin) {
             for (auto &f : frames)
@@ -296,7 +415,11 @@ struct Runtime {
         const auto cur_dropped = Losses();
         const auto cur_oversized = oversized.load(std::memory_order_relaxed);
         const auto cur_pending = pending_metrics.size();
+        const auto *registry = registry_instance.load(std::memory_order_acquire);
+        const auto cur_dynamic = registry ? registry->count.load(std::memory_order_relaxed) : 0;
+        const auto cur_rejected = registry ? registry->rejected.load(std::memory_order_relaxed) : 0;
         const bool counters_changed = events != last_pub_events || cur_dropped != last_pub_dropped ||
+                                      cur_dynamic != last_pub_dynamic || cur_rejected != last_pub_rejected ||
                                       cur_oversized != last_pub_oversized ||
                                       history_misses != last_pub_history_misses ||
                                       cur_pending != last_pub_pending ||
@@ -342,6 +465,17 @@ struct Runtime {
         next.values.reserve(values.size());
         for (const auto &v : values)
             next.values.push_back(v.second);
+        next.tracks.reserve(tracks.size());
+        for (const auto &v : tracks)
+            next.tracks.push_back(v.second);
+        next.recent_scope_errors.assign(recent_errors.begin(), recent_errors.end());
+        next.scope_errors = scope_errors;
+        next.retired_tracks = retired_tracks;
+        next.dynamic_sites = cur_dynamic;
+        next.dynamic_site_bytes = registry ? registry->bytes.load(std::memory_order_relaxed) : 0;
+        next.rejected_sites = cur_rejected;
+        last_pub_dynamic = cur_dynamic;
+        last_pub_rejected = cur_rejected;
         last_pub_events = events;
         last_pub_dropped = cur_dropped;
         last_pub_oversized = cur_oversized;
@@ -351,6 +485,59 @@ struct Runtime {
         live_dirty = false;
         std::lock_guard<std::mutex> lock(snapshot_mutex);
         std::swap(snapshot, next);
+    }
+    void CopyPayload(const Ring &ring, const detail::Header &raw, std::uint8_t *out) const noexcept {
+        const auto total = static_cast<std::size_t>(raw.text_size) + static_cast<std::size_t>(raw.payload_size);
+        if (!total || total > MaxEventBytes)
+            return;
+        const auto start = static_cast<std::size_t>(raw.payload_offset & payload_mask);
+        const auto first = std::min(total, payload_capacity - start);
+        std::memcpy(out, ring.payloads.get() + start, first);
+        if (first < total)
+            std::memcpy(out + first, ring.payloads.get(), total - first);
+    }
+    // A track can be resumed on another thread: its definition may sit in a
+    // ring not drained yet. It was published before any later event of the
+    // track (ownership handoff), so a scan of the published records finds it.
+    void ResolveTrack(std::uint64_t serial) {
+        const auto count =
+            std::min<std::uint64_t>(next_thread.load(std::memory_order_acquire), config.max_threads);
+        std::uint8_t text[MaxEventBytes];
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto &ring = rings[i];
+            const auto head = ring.head.load(std::memory_order_acquire);
+            for (auto t = ring.tail.load(std::memory_order_relaxed); t < head; ++t) {
+                const auto &raw = ring.events[t & ring_mask];
+                if (raw.kind != detail::TrackDefineKind || raw.track != serial)
+                    continue;
+                CopyPayload(ring, raw, text);
+                scratch_error.clear();
+                if (writer.DefineTrack(serial, std::string(reinterpret_cast<const char *>(text), raw.text_size),
+                                       scratch_error))
+                    TrackDefined(writer.TrackId(serial));
+                else
+                    SetError(scratch_error.c_str());
+                return;
+            }
+        }
+    }
+    void RetireTrack(std::uint64_t serial) {
+        if (!writer.TrackId(serial))
+            ResolveTrack(serial);
+        const auto id = writer.TrackId(serial);
+        if (!id || retiring.count(id))
+            return;
+        retiring.emplace(id, pass);
+        ++retired_tracks;
+        tracks.erase(id);
+        // Keep cumulative statistics of destroyed tracks in one bounded bucket.
+        auto it = latest.lower_bound(ScopeKey{id, 0, 0});
+        while (it != latest.end() && std::get<0>(it->first) == id) {
+            Merge(latest[ScopeKey{RetiredTracks, std::get<1>(it->first), 0}], it->second);
+            latest[ScopeKey{RetiredTracks, std::get<1>(it->first), 0}].track = RetiredTracks;
+            it = latest.erase(it);
+        }
+        live_dirty = true;
     }
     void CollectImpl() {
         std::uint64_t watermark = Clock();
@@ -387,14 +574,27 @@ struct Runtime {
                         std::memcpy(payload_tmp + first, ring.payloads.get(), total - first);
                 }
                 scratch_error.clear();
-                bool ok = total <= MaxEventBytes &&
-                          writer.Convert(raw, payload_tmp, static_cast<std::uint32_t>(i + 1), scratch_event,
-                                         scratch_error) &&
-                          writer.Event(scratch_event, scratch_error);
-                if (ok) {
-                    ++events;
-                    Live(scratch_event);
-                } else {
+                bool ok = total <= MaxEventBytes;
+                if (ok && raw.kind == detail::TrackDefineKind) {
+                    ok = writer.DefineTrack(raw.track,
+                                            std::string(reinterpret_cast<const char *>(payload_tmp), raw.text_size),
+                                            scratch_error);
+                    if (ok)
+                        TrackDefined(writer.TrackId(raw.track));
+                } else if (ok && raw.kind == detail::TrackDestroyedKind) {
+                    RetireTrack(raw.track);
+                } else if (ok) {
+                    if (raw.track && !writer.TrackId(raw.track))
+                        ResolveTrack(raw.track);
+                    ok = writer.Convert(raw, payload_tmp, static_cast<std::uint32_t>(i + 1), scratch_event,
+                                        scratch_error) &&
+                         writer.Event(scratch_event, scratch_error);
+                    if (ok) {
+                        ++events;
+                        Live(scratch_event);
+                    }
+                }
+                if (!ok) {
                     dropped.fetch_add(1, std::memory_order_relaxed);
                     SetError(scratch_error.empty() ? "Invalid event record" : scratch_error.c_str());
                 }
@@ -403,6 +603,16 @@ struct Runtime {
                 ++tail;
                 ring.tail.store(tail, std::memory_order_release);
             }
+        }
+        // Two passes after a track's destruction notice, every event it emitted
+        // has been drained: forget it so memory follows the live tracks only.
+        ++pass;
+        for (auto it = retiring.begin(); it != retiring.end();) {
+            if (pass - it->second >= 2) {
+                writer.ForgetTrack(it->first);
+                it = retiring.erase(it);
+            } else
+                ++it;
         }
         ApplyMetrics(watermark);
         writer.Flush();
@@ -441,6 +651,7 @@ static_assert(std::atomic<Runtime *>::is_always_lock_free, "Lock-free pointers r
 struct ThreadState {
     std::uint64_t generation = 0, sequence = 0, scope = 0, next_scope = 0;
     Ring *ring = nullptr;
+    Track *track = nullptr; // entered logical track; survives session changes
     std::uint32_t depth = 0, stripe = 0;
 };
 thread_local ThreadState thread_state;
@@ -449,16 +660,20 @@ struct Access {
     LazyErrorGuard errors;
     Runtime *runtime = nullptr;
     std::atomic<std::uint64_t> *stripe = nullptr;
+    // Read the TLS address once: with emulated TLS (Android below API 29),
+    // every `thread_state` access may otherwise cost a runtime call.
+    ThreadState *ts = nullptr;
     Access() noexcept {
         if (!active.load(std::memory_order_relaxed))
             return;
         errors.Save();
-        auto slot = thread_state.stripe;
+        ts = &thread_state;
+        auto slot = ts->stripe;
         if (!slot) {
             slot = static_cast<std::uint32_t>(
                        next_stripe.fetch_add(1, std::memory_order_relaxed) % ReaderStripes) +
                    1;
-            thread_state.stripe = slot;
+            ts->stripe = slot;
         }
         stripe = &reader_stripes[slot - 1].count;
         stripe->fetch_add(1, std::memory_order_seq_cst);
@@ -471,18 +686,20 @@ struct Access {
     Ring *Thread() noexcept {
         if (!runtime)
             return nullptr;
-        if (thread_state.generation != runtime->generation) {
-            const auto saved_stripe = thread_state.stripe;
-            thread_state = {};
-            thread_state.stripe = saved_stripe;
-            thread_state.generation = runtime->generation;
+        if (ts->generation != runtime->generation) {
+            const auto saved_stripe = ts->stripe;
+            auto *const saved_track = ts->track;
+            *ts = {};
+            ts->stripe = saved_stripe;
+            ts->track = saved_track;
+            ts->generation = runtime->generation;
             const auto index = runtime->next_thread.fetch_add(1, std::memory_order_acq_rel);
             if (index < runtime->config.max_threads)
-                thread_state.ring = &runtime->rings[index];
+                ts->ring = &runtime->rings[index];
         }
-        if (!thread_state.ring)
+        if (!ts->ring)
             runtime->dropped.fetch_add(1, std::memory_order_relaxed);
-        return thread_state.ring;
+        return ts->ring;
     }
     void Emit(detail::Header &h, const char *text = nullptr, Bytes payload = {}) noexcept {
         auto *ring = Thread();
@@ -540,7 +757,7 @@ struct Access {
         }
         h.text_size = static_cast<std::uint16_t>(length);
         h.payload_size = static_cast<std::uint16_t>(payload.size);
-        h.sequence = ++thread_state.sequence;
+        h.sequence = ++ts->sequence;
         ring->events[head & runtime->ring_mask] = h;
         ring->head.store(head + 1, std::memory_order_release);
     }
@@ -553,6 +770,211 @@ detail::Header Point(Runtime &r, Kind k, const Site *site = nullptr) noexcept {
     h.timestamp = Clock();
     h.frame = r.frame.load(std::memory_order_relaxed);
     return h;
+}
+} // namespace
+
+// A logical track. The owning thread (bit pattern in `state`) is the only one
+// touching the mutable fields; ownership moves by acquire/release CAS.
+class Track {
+  public:
+    std::atomic<std::uintptr_t> state{0}; // owner key, bit 0 = destruction pending
+    std::uint64_t serial = 0;
+    std::uint32_t tag = 0, depth = 0;
+    std::string name; // immutable after creation
+    Track *previous = nullptr; // context the owner returns to on leave
+    std::uint64_t generation = 0, scope = 0, next_scope = 0;
+    std::uint64_t suspended_total = 0, suspended_since = 0, last_suspension = 0, run_start = 0,
+                  run_generation = 0;
+    detail::OpenSlot open[VerifiedScopeDepth]{};
+};
+static_assert(std::atomic<std::uintptr_t>::is_always_lock_free, "Lock-free pointers required");
+// Modules built against the previous header allocate cyi::Scope themselves:
+// the context tag must fit in former padding.
+struct ScopeLayout10 {
+    const Site *site;
+    std::uint64_t generation, start, frame, identity, parent;
+    std::uint32_t depth;
+};
+static_assert(sizeof(Scope) == sizeof(ScopeLayout10) && alignof(Scope) == alignof(ScopeLayout10),
+              "cyi::Scope layout must stay compatible");
+
+namespace {
+constexpr std::uint32_t Verified = VerifiedScopeDepth;
+std::uintptr_t Owner() noexcept { return reinterpret_cast<std::uintptr_t>(&thread_state); }
+
+// Nesting state of the current context: the entered track, or the thread.
+struct Context {
+    Track *track = nullptr;
+    std::uint64_t *scope = nullptr, *next = nullptr;
+    std::uint32_t *depth = nullptr;
+    detail::OpenSlot *open = nullptr;
+    std::uint32_t tag = 0;
+};
+
+// The calling thread owns `t`. Declares the track once per session and starts
+// its nesting afresh: scopes left open by a previous session never continue.
+CYI_COLD void DefineTrack(Access &a, Track &t) noexcept {
+    auto &r = *a.runtime;
+    t.generation = r.generation;
+    t.scope = t.next_scope = 0;
+    t.depth = 0;
+    std::memset(static_cast<void *>(t.open), 0, sizeof(t.open));
+    t.run_start = r.origin; // already entered when the session started
+    t.run_generation = r.generation;
+    detail::Header h;
+    h.kind = detail::TrackDefineKind;
+    h.track = t.serial;
+    h.timestamp = r.origin;
+    a.Emit(h, t.name.c_str());
+}
+CYI_INLINE void SyncTrack(Access &a, Track &t) noexcept {
+    if (t.generation != a.runtime->generation)
+        DefineTrack(a, t);
+}
+
+CYI_INLINE Context Current(Access &a, Ring &ring) noexcept {
+    Context c;
+    auto &ts = *a.ts; // set whenever a.Thread() returned a ring
+    if (auto *t = ts.track) {
+        SyncTrack(a, *t);
+        c.track = t;
+        c.scope = &t->scope;
+        c.next = &t->next_scope;
+        c.depth = &t->depth;
+        c.open = t->open;
+        c.tag = t->tag;
+    } else {
+        c.scope = &ts.scope;
+        c.next = &ts.next_scope;
+        c.depth = &ts.depth;
+        c.open = ring.open;
+        c.tag = ring.tag;
+    }
+    return c;
+}
+
+CYI_COLD void ReportScopeError(Access &a, ScopeErrorCode code, const Site *site, std::uint64_t track,
+                      std::uint64_t identity, std::uint64_t current, std::uint32_t depth, std::uint64_t count,
+                      const char *text = nullptr) noexcept {
+    auto h = Point(*a.runtime, Kind::ScopeError, site);
+    h.track = track;
+    h.scope = identity;
+    h.parent = current;
+    h.depth = depth;
+    h.level = Level::Error;
+    count = std::min<std::uint64_t>(count, UINT64_MAX >> 16);
+    h.value = Number::Unsigned(static_cast<std::uint64_t>(code) | (count << 16));
+    a.Emit(h, text);
+}
+
+CYI_INLINE bool BeginScope(Access &a, const Site *site, detail::ScopeState &out) noexcept {
+    auto *ring = a.Thread();
+    if (!ring)
+        return false;
+    const auto c = Current(a, *ring);
+    const auto start = Clock();
+    if (!start) {
+        a.runtime->dropped.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    out.site = site;
+    out.generation = a.runtime->generation;
+    out.start = start;
+    out.frame = a.runtime->frame.load(std::memory_order_relaxed);
+    out.identity = ++*c.next;
+    out.parent = *c.scope;
+    out.depth = (*c.depth)++;
+    out.context = c.tag;
+    out.suspended = c.track ? c.track->suspended_total : 0;
+    *c.scope = out.identity;
+    if (out.depth < Verified)
+        c.open[out.depth] = {out.identity, out.suspended};
+    return true;
+}
+
+// Shared by RAII scopes and explicit tokens. `token` scopes carry their own
+// suspension origin; RAII scopes read it from the verified slots of the track.
+CYI_INLINE void EndScope(Access &a, const detail::ScopeState &t, bool token) noexcept {
+    if (!a.runtime || a.runtime->generation != t.generation)
+        return; // opened in a previous session: ignored, as before
+    auto *ring = a.Thread();
+    if (!ring)
+        return;
+    const auto c = Current(a, *ring);
+    const auto track = c.track ? c.track->serial : 0;
+    const auto current = *c.scope;
+    if (c.tag != t.context) {
+        ReportScopeError(a, ScopeErrorCode::WrongContext, t.site, track, t.identity, current, t.depth, 0);
+        return;
+    }
+    const auto depth = *c.depth;
+    std::uint64_t unclosed = 0;
+    if (current != t.identity) {
+        // Only a verified ancestor may close its open descendants.
+        if (t.depth < depth && t.depth < Verified && c.open[t.depth].identity == t.identity)
+            unclosed = depth - t.depth - 1;
+        else {
+            ReportScopeError(a, ScopeErrorCode::EndNotCurrent, t.site, track, t.identity, current, t.depth, 0);
+            return;
+        }
+    }
+    detail::Header h;
+    h.kind = Kind::Scope;
+    h.site = t.site;
+    h.timestamp = t.start;
+    h.end = Clock();
+    auto suspended_at = t.suspended;
+    if (c.track && !token) {
+        if (t.depth < Verified)
+            suspended_at = c.open[t.depth].suspended;
+        else
+            h.flags |= UnknownSuspension;
+    }
+    *c.depth = t.depth;
+    *c.scope = t.parent;
+    for (auto d = t.depth; d < depth && d < Verified; ++d)
+        c.open[d].identity = 0;
+    if (unclosed)
+        ReportScopeError(a, ScopeErrorCode::UnclosedChildren, t.site, track, t.identity, current, t.depth,
+                         unclosed);
+    if (h.end < h.timestamp) {
+        a.runtime->dropped.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    h.frame = t.frame;
+    h.scope = t.identity;
+    h.parent = t.parent;
+    h.depth = t.depth;
+    if (c.track) {
+        h.track = track;
+        const auto total = c.track->suspended_total;
+        h.value = Number::Unsigned((h.flags & UnknownSuspension) || total < suspended_at ? 0 : total - suspended_at);
+    }
+    a.Emit(h);
+}
+
+// Called by the thread that obtained exclusive access to a destroyed track.
+void FinalizeTrack(Track *t) noexcept {
+    {
+        Access a;
+        if (a.runtime && t->generation == a.runtime->generation && a.Thread()) {
+            if (t->depth)
+                ReportScopeError(a, ScopeErrorCode::TrackDestroyedOpen, nullptr, t->serial, t->scope, 0, 0, t->depth);
+            detail::Header h;
+            h.kind = detail::TrackDestroyedKind;
+            h.track = t->serial;
+            h.timestamp = a.runtime->origin;
+            a.Emit(h);
+        }
+    }
+    delete t;
+}
+void ReleaseTrack(Track *t) noexcept {
+    auto expected = Owner();
+    if (t->state.compare_exchange_strong(expected, 0, std::memory_order_release, std::memory_order_acquire))
+        return;
+    if (expected == (Owner() | 1u))
+        FinalizeTrack(t); // destroyed by another thread while entered here
 }
 } // namespace
 
@@ -632,6 +1054,7 @@ bool Session::Start(const Config &config, std::string &error) noexcept {
             r->rings[i].events = std::make_unique<detail::Header[]>(ring_cap);
             r->rings[i].payloads = std::make_unique<std::uint8_t[]>(payload_cap);
             r->rings[i].metric_time.store(r->origin, std::memory_order_relaxed);
+            r->rings[i].tag = static_cast<std::uint32_t>(i + 1) & 0x7fffffffu;
         }
         // Claim single-session ownership before opening any file: a rejected
         // second session must never truncate the active session's output, and
@@ -736,7 +1159,7 @@ void Session::Stop() noexcept {
     r->Collect();
 #if CYI_HAS_EXCEPTIONS
     try {
-        r->writer.Finish(r->events, r->Losses(), r->oversized.load(std::memory_order_relaxed),
+        r->writer.Finish(r->Losses(), r->oversized.load(std::memory_order_relaxed),
                          detail::RelativeNs(Clock(), r->origin));
         if (!r->writer.Error().empty())
             r->SetError(r->writer.Error().c_str());
@@ -746,7 +1169,7 @@ void Session::Stop() noexcept {
         r->SetError("Trace finalization failed");
     }
 #else
-    r->writer.Finish(r->events, r->Losses(), r->oversized.load(std::memory_order_relaxed),
+    r->writer.Finish(r->Losses(), r->oversized.load(std::memory_order_relaxed),
                      detail::RelativeNs(Clock(), r->origin));
     if (!r->writer.Error().empty())
         r->SetError(r->writer.Error().c_str());
@@ -792,44 +1215,240 @@ Scope::Scope(const Site *s) noexcept : site_(s) {
     if (!s)
         return;
     Access a;
-    if (!a.Thread())
+    detail::ScopeState state;
+    if (!BeginScope(a, s, state))
         return;
-    start_ = Clock();
-    if (!start_) {
-        a.runtime->dropped.fetch_add(1, std::memory_order_relaxed);
-        return;
-    }
-    generation_ = a.runtime->generation;
-    frame_ = a.runtime->frame.load(std::memory_order_relaxed);
-    identity_ = ++thread_state.next_scope;
-    parent_ = thread_state.scope;
-    depth_ = thread_state.depth++;
-    thread_state.scope = identity_;
+    generation_ = state.generation;
+    start_ = state.start;
+    frame_ = state.frame;
+    identity_ = state.identity;
+    parent_ = state.parent;
+    depth_ = state.depth;
+    context_ = state.context;
 }
 
 Scope::~Scope() noexcept {
     if (!generation_)
         return;
     Access a;
-    if (!a.runtime || a.runtime->generation != generation_ || thread_state.generation != generation_)
+    detail::ScopeState state;
+    state.site = site_;
+    state.generation = generation_;
+    state.start = start_;
+    state.frame = frame_;
+    state.identity = identity_;
+    state.parent = parent_;
+    state.depth = depth_;
+    state.context = context_;
+    EndScope(a, state, false);
+}
+
+namespace detail {
+const char *DynamicSiteCategory(const Site *s) noexcept {
+    auto *registry = registry_instance.load(std::memory_order_acquire);
+    if (!s || !registry || !registry->count.load(std::memory_order_acquire))
+        return "";
+    std::lock_guard<std::mutex> lock(registry->mutex);
+    const auto found = registry->categories.find(s);
+    return found == registry->categories.end() ? "" : found->second;
+}
+
+const Site *MakeSite(const SiteDesc &d) noexcept {
+    auto *registry = Registry();
+    if (!registry)
+        return nullptr;
+    auto valid = [](std::string_view v) {
+        return v.size() <= MaxSiteText && v.find('\0') == std::string_view::npos;
+    };
+    if (d.name.empty() || !valid(d.name) || !valid(d.file) || !valid(d.category) || !valid(d.unit) ||
+        static_cast<std::uint8_t>(d.numeric) > static_cast<std::uint8_t>(NumericType::Double)) {
+        registry->rejected.fetch_add(1, std::memory_order_relaxed);
+        return nullptr;
+    }
+    auto make = [&]() -> const Site * {
+        // NUL separators are unambiguous: NUL bytes are rejected above.
+        std::string key;
+        key.reserve(d.category.size() + d.name.size() + d.file.size() + d.unit.size() + 9);
+        key.append(d.category).push_back('\0');
+        key.append(d.name).push_back('\0');
+        key.append(d.file).push_back('\0');
+        key.append(d.unit).push_back('\0');
+        for (unsigned i = 0; i < 4; ++i)
+            key.push_back(static_cast<char>((d.line >> (i * 8)) & 0xffu));
+        key.push_back(static_cast<char>(d.numeric));
+        std::lock_guard<std::mutex> lock(registry->mutex);
+        const auto found = registry->by_key.find(key);
+        if (found != registry->by_key.end())
+            return &found->second->site;
+        if (registry->records.size() >= registry->limit) {
+            registry->rejected.fetch_add(1, std::memory_order_relaxed);
+            return nullptr;
+        }
+        std::uint64_t added = sizeof(SiteRecord) + key.size();
+        auto intern = [&](std::string_view v) {
+            const auto inserted = registry->strings.emplace(v);
+            if (inserted.second)
+                added += v.size() + 1;
+            return inserted.first->c_str();
+        };
+        const auto *name = intern(d.name);
+        const auto *file = intern(d.file);
+        const auto *category = intern(d.category);
+        const auto *unit = intern(d.unit);
+        registry->records.push_back(SiteRecord{Site{name, file, d.line, unit, d.numeric}, category});
+        const SiteRecord *record = &registry->records.back();
+        registry->by_key.emplace(std::move(key), record);
+        if (!d.category.empty())
+            registry->categories.emplace(&record->site, category);
+        registry->bytes.fetch_add(added, std::memory_order_relaxed);
+        registry->count.store(registry->records.size(), std::memory_order_release);
+        return &record->site;
+    };
+#if CYI_HAS_EXCEPTIONS
+    try {
+        return make();
+    } catch (...) {
+        registry->rejected.fetch_add(1, std::memory_order_relaxed);
+        return nullptr;
+    }
+#else
+    return make();
+#endif
+}
+
+void SetDynamicSiteLimit(std::size_t sites) noexcept {
+    if (auto *registry = Registry()) {
+        std::lock_guard<std::mutex> lock(registry->mutex);
+        registry->limit = sites;
+    }
+}
+
+ScopeState ScopeBegin(const Site *site) noexcept {
+    ScopeState state;
+    if (!site)
+        return state;
+    Access a;
+    BeginScope(a, site, state);
+    return state;
+}
+
+void ScopeEnd(const ScopeState &token) noexcept {
+    if (!token.generation || !token.site)
         return;
-    thread_state.depth = depth_;
-    thread_state.scope = parent_;
-    detail::Header h;
-    h.kind = Kind::Scope;
-    h.site = site_;
-    h.timestamp = start_;
-    h.end = Clock();
-    if (h.end < start_) {
-        a.runtime->dropped.fetch_add(1, std::memory_order_relaxed);
+    Access a;
+    EndScope(a, token, true);
+}
+
+Track *TrackCreate(std::string_view name) noexcept {
+    static std::atomic<std::uint64_t> serials{0};
+    auto *t = new (std::nothrow) Track();
+    if (!t)
+        return nullptr;
+    auto n = std::min(name.size(), MaxTrackName);
+    const auto nul = name.find('\0');
+    if (nul < n)
+        n = nul;
+    else if (n < name.size()) // never split a UTF-8 code point
+        while (n && (static_cast<unsigned char>(name[n]) & 0xc0) == 0x80)
+            --n;
+#if CYI_HAS_EXCEPTIONS
+    try {
+        t->name.assign(name.data(), n);
+    } catch (...) {
+        delete t;
+        return nullptr;
+    }
+#else
+    t->name.assign(name.data(), n);
+#endif
+    t->serial = serials.fetch_add(1, std::memory_order_relaxed) + 1;
+    t->tag = 0x80000000u | static_cast<std::uint32_t>(t->serial & 0x7fffffffu);
+    return t;
+}
+
+bool TrackEnter(Track *t) noexcept {
+    if (!t)
+        return false;
+    Access a;
+    auto *ring = a.runtime ? a.Thread() : nullptr;
+    std::uintptr_t expected = 0;
+    if (!t->state.compare_exchange_strong(expected, Owner(), std::memory_order_acquire,
+                                          std::memory_order_relaxed)) {
+        if (ring)
+            ReportScopeError(a, ScopeErrorCode::TrackBusy, nullptr, 0, 0, 0, 0, 0, t->name.c_str());
+        return false;
+    }
+    t->previous = thread_state.track;
+    thread_state.track = t;
+    t->last_suspension = 0;
+    if (ring) {
+        SyncTrack(a, *t);
+        const auto now = Clock();
+        if (now && t->suspended_since && now >= t->suspended_since) {
+            t->suspended_total += now - t->suspended_since;
+            t->last_suspension = now - std::max(t->suspended_since, std::min(now, a.runtime->origin));
+        }
+        t->run_start = now;
+        t->run_generation = now ? a.runtime->generation : 0;
+    }
+    t->suspended_since = 0;
+    return true;
+}
+
+void TrackLeave(Track *t) noexcept {
+    if (!t)
+        return;
+    Access a;
+    auto *ring = a.runtime ? a.Thread() : nullptr;
+    if (thread_state.track != t) {
+        if (ring)
+            ReportScopeError(a, ScopeErrorCode::TrackNotCurrent, nullptr, 0, 0, 0, 0, 0, t->name.c_str());
         return;
     }
-    h.frame = frame_;
-    h.scope = identity_;
-    h.parent = parent_;
-    h.depth = depth_;
-    a.Emit(h);
+    std::uint64_t now = 0;
+    if (ring) {
+        SyncTrack(a, *t);
+        now = Clock();
+        if (now && t->run_generation == a.runtime->generation && now >= t->run_start) {
+            detail::Header h;
+            h.kind = Kind::TrackRun;
+            h.track = t->serial;
+            h.timestamp = t->run_start;
+            h.end = now;
+            h.frame = a.runtime->frame.load(std::memory_order_relaxed);
+            h.value = Number::Unsigned(t->last_suspension);
+            a.Emit(h);
+        }
+    }
+    t->suspended_since = now; // 0 without a session: the gap is not measured
+    t->last_suspension = 0;
+    thread_state.track = t->previous;
+    t->previous = nullptr;
+    ReleaseTrack(t);
 }
+
+void TrackDestroy(Track *t) noexcept {
+    if (!t)
+        return;
+    if (t->state.load(std::memory_order_acquire) == Owner()) {
+        if (thread_state.track == t)
+            detail::TrackLeave(t);
+        else {
+            // Entered here below another track: unlink it from the resume chain.
+            for (auto *p = thread_state.track; p; p = p->previous)
+                if (p->previous == t) {
+                    p->previous = t->previous;
+                    break;
+                }
+            t->previous = nullptr;
+            t->state.store(0, std::memory_order_release);
+        }
+    }
+    // Owned elsewhere: the owner finalizes the track when it leaves it.
+    if (t->state.fetch_or(1u, std::memory_order_acq_rel) == 0)
+        FinalizeTrack(t);
+}
+} // namespace detail
 
 void MetricValue(const Site *site, Kind kind, Number value) noexcept {
     if (!site)

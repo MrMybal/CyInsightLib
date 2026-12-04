@@ -24,9 +24,9 @@ bool ReadTraceImpl(const std::string &path, TraceVisitor &visitor, TraceSummary 
     if (!in.read(reinterpret_cast<char *>(header), 24))
         return fail("Truncated .cytrace header");
     Cursor h(header, sizeof(header));
-    if (h.Get(2) != 1)
+    if (h.Get(2) != VersionMajor)
         return fail("Unsupported .cytrace major version");
-    h.Get(2);
+    summary.version_minor = static_cast<std::uint16_t>(h.Get(2));
     const auto header_size = h.Get(4);
     summary.origin_ns = h.Get(8);
     if (h.Get(8) || !h.End() || header_size < 32 || header_size > MaxChunk)
@@ -38,7 +38,18 @@ bool ReadTraceImpl(const std::string &path, TraceVisitor &visitor, TraceSummary 
         return fail("Truncated .cytrace header extension");
 
     std::map<std::uint64_t, SiteInfo> sites;
-    std::set<std::uint64_t> types, queues;
+    std::set<std::uint64_t> types, queues, tracks;
+    // A site is delivered once its optional attributes chunk has been seen.
+    bool site_pending = false;
+    SiteInfo pending_site;
+    auto flush_site = [&] {
+        if (site_pending) {
+            site_pending = false;
+            visitor.Site(pending_site);
+        }
+    };
+    bool totals_seen = false;
+    std::uint64_t basic_events = 0, totals_extended = 0, totals_errors = 0;
     std::set<std::pair<std::string, std::uint32_t>> type_keys;
     std::map<std::uint32_t, std::uint64_t> sequences;
     Buffer body;
@@ -49,7 +60,46 @@ bool ReadTraceImpl(const std::string &path, TraceVisitor &visitor, TraceSummary 
             return fail("Trace read failed");
         if (!recover)
             return fail("Incomplete .cytrace");
+        flush_site();
         summary.warning = "Incomplete capture: only complete chunks recovered";
+        return true;
+    };
+    // Common type-4 body, also the prefix of a 1.1 extended event.
+    auto read_event = [&](Cursor &c, TraceEvent &e, bool extended) -> bool {
+        const auto k = c.Get(2);
+        e.kind = static_cast<Kind>(k);
+        e.flags = static_cast<std::uint16_t>(c.Get(2));
+        e.thread = static_cast<std::uint32_t>(c.Get(4));
+        e.sequence = c.Get(8);
+        e.site = c.Get(8);
+        e.type = c.Get(8);
+        e.queue = c.Get(8);
+        e.timestamp_ns = c.Get(8);
+        e.end_ns = c.Get(8);
+        e.frame = c.Get(8);
+        e.scope = c.Get(8);
+        e.parent = c.Get(8);
+        e.depth = static_cast<std::uint32_t>(c.Get(4));
+        const auto level = c.Get(1), number = c.Get(1);
+        const auto reserved = c.Get(2);
+        e.value.bits = c.Get(8);
+        e.text = c.Text();
+        const auto n = c.Get(4);
+        e.payload = c.Bytes(static_cast<std::size_t>(n));
+        if (extended) {
+            e.track = c.Get(8);
+            e.suspended_ns = c.Get(8);
+        }
+        if (!c.End())
+            return fail(c.Error());
+        if (!k || !e.thread || !e.sequence || e.sequence <= sequences[e.thread] || level > 4 ||
+            number > 2 || reserved || (e.site && !sites.count(e.site)) ||
+            (e.type && !types.count(e.type)) || (e.queue && !queues.count(e.queue)) ||
+            (e.track && !tracks.count(e.track)))
+            return fail("Invalid event reference or ordering");
+        sequences[e.thread] = e.sequence;
+        e.level = static_cast<Level>(level);
+        e.value.type = static_cast<NumericType>(number);
         return true;
     };
     for (;;) {
@@ -73,6 +123,8 @@ bool ReadTraceImpl(const std::string &path, TraceVisitor &visitor, TraceSummary 
         const auto flags = c.Get(2);
         if (flags)
             continue; // a future chunk with unsupported semantics
+        if (kind != Chunk::SiteAttributes)
+            flush_site();
         if (kind == Chunk::Site) {
             SiteInfo s;
             s.id = c.Get(8);
@@ -87,7 +139,57 @@ bool ReadTraceImpl(const std::string &path, TraceVisitor &visitor, TraceSummary 
                 return fail("Invalid site definition");
             s.numeric = static_cast<NumericType>(n);
             sites.emplace(s.id, s);
-            visitor.Site(s);
+            pending_site = std::move(s);
+            site_pending = true;
+        } else if (kind == Chunk::SiteAttributes) {
+            const auto id = c.Get(8);
+            auto category = c.Text();
+            if (!c.End())
+                return fail(c.Error());
+            if (!site_pending || pending_site.id != id || category.empty())
+                return fail("Invalid site attributes");
+            sites[id].category = category;
+            pending_site.category = std::move(category);
+            flush_site();
+        } else if (kind == Chunk::Track) {
+            TrackInfo t;
+            t.id = c.Get(8);
+            t.name = c.Text();
+            if (!c.End())
+                return fail(c.Error());
+            if (!t.id || !tracks.insert(t.id).second)
+                return fail("Invalid track definition");
+            visitor.Track(t);
+        } else if (kind == Chunk::ExtendedEvent) {
+            TraceEvent e;
+            if (!read_event(c, e, true))
+                return false;
+            const bool scope = e.kind == Kind::Scope, run = e.kind == Kind::TrackRun,
+                       error_event = e.kind == Kind::ScopeError;
+            if (!scope && !run && !error_event)
+                return fail("Unsupported extended event kind");
+            if ((scope || run) && (!e.track || e.end_ns < e.timestamp_ns))
+                return fail("Invalid track event");
+            if (scope && (!e.site || e.suspended_ns > e.end_ns - e.timestamp_ns))
+                return fail("Invalid track scope");
+            if (error_event) {
+                const auto code = e.value.bits & 0xffffu;
+                if (e.value.type != NumericType::UInt64 || !code ||
+                    code > static_cast<std::uint64_t>(ScopeErrorCode::TrackDestroyedOpen))
+                    return fail("Invalid scope error");
+                ++summary.scope_errors;
+            }
+            ++summary.extended_events;
+            ++summary.events;
+            visitor.Event(e);
+        } else if (kind == Chunk::ExtensionTotals) {
+            totals_extended = c.Get(8);
+            totals_errors = c.Get(8);
+            if (!c.End())
+                return fail(c.Error());
+            if (totals_seen)
+                return fail("Duplicate extension totals");
+            totals_seen = true;
         } else if (kind == Chunk::Type) {
             TypeInfo t;
             t.id = c.Get(8);
@@ -116,35 +218,12 @@ bool ReadTraceImpl(const std::string &path, TraceVisitor &visitor, TraceSummary 
             visitor.Queue(q);
         } else if (kind == Chunk::Event) {
             TraceEvent e;
-            const auto k = c.Get(2);
-            e.kind = static_cast<Kind>(k);
-            e.flags = static_cast<std::uint16_t>(c.Get(2));
-            e.thread = static_cast<std::uint32_t>(c.Get(4));
-            e.sequence = c.Get(8);
-            e.site = c.Get(8);
-            e.type = c.Get(8);
-            e.queue = c.Get(8);
-            e.timestamp_ns = c.Get(8);
-            e.end_ns = c.Get(8);
-            e.frame = c.Get(8);
-            e.scope = c.Get(8);
-            e.parent = c.Get(8);
-            e.depth = static_cast<std::uint32_t>(c.Get(4));
-            const auto level = c.Get(1), number = c.Get(1);
-            const auto reserved = c.Get(2);
-            e.value.bits = c.Get(8);
-            e.text = c.Text();
-            const auto n = c.Get(4);
-            e.payload = c.Bytes(static_cast<std::size_t>(n));
-            if (!c.End())
-                return fail(c.Error());
-            if (!k || !e.thread || !e.sequence || e.sequence <= sequences[e.thread] || level > 4 ||
-                number > 2 || reserved || (e.site && !sites.count(e.site)) ||
-                (e.type && !types.count(e.type)) || (e.queue && !queues.count(e.queue)))
+            if (!read_event(c, e, false))
+                return false;
+            if (e.track)
                 return fail("Invalid event reference or ordering");
-            sequences[e.thread] = e.sequence;
-            e.level = static_cast<Level>(level);
-            e.value.type = static_cast<NumericType>(number);
+            if (e.kind == Kind::TrackRun || e.kind == Kind::ScopeError)
+                return fail("Extended event kind in a basic event chunk");
             if ((e.kind == Kind::Scope || e.kind == Kind::GpuZone) && e.end_ns < e.timestamp_ns)
                 return fail("Invalid scope duration");
             if ((e.kind == Kind::Scope || e.kind == Kind::Marker || e.kind == Kind::Log ||
@@ -160,6 +239,7 @@ bool ReadTraceImpl(const std::string &path, TraceVisitor &visitor, TraceSummary 
                 (e.kind == Kind::Value || e.kind == Kind::CounterAdd || e.kind == Kind::CounterSet) &&
                 sites.at(e.site).numeric != e.value.type)
                 return fail("Metric type mismatch");
+            ++basic_events;
             ++summary.events;
             visitor.Event(e);
         } else if (kind == Chunk::End) {
@@ -169,8 +249,14 @@ bool ReadTraceImpl(const std::string &path, TraceVisitor &visitor, TraceSummary 
             summary.end_ns = c.Get(8);
             if (!c.End())
                 return fail(c.Error());
-            if (count != summary.events || in.peek() != std::char_traits<char>::eof())
+            if (count != basic_events || in.peek() != std::char_traits<char>::eof())
                 return fail("Inconsistent .cytrace completion");
+            // A 1.1 writer always records totals; a 1.0 file may hold none.
+            if ((summary.version_minor >= 1 && !totals_seen) ||
+                (!totals_seen && summary.extended_events) ||
+                (totals_seen &&
+                 (totals_extended != summary.extended_events || totals_errors != summary.scope_errors)))
+                return fail("Inconsistent .cytrace extension totals");
             summary.complete = true;
             return true;
         }

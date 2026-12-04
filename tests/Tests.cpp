@@ -1,5 +1,6 @@
 // Copyright (c) 2026 Cyberalien. SPDX-License-Identifier: MIT
 #include "../src/Format.hpp"
+#include "LegacyReader10.hpp"
 #include <CyInsightLib/Trace.hpp>
 #include <atomic>
 #include <cassert>
@@ -11,6 +12,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <string_view>
 #include <limits>
 #include <new>
 #include <stdexcept>
@@ -94,6 +96,33 @@ void operator delete(void *p, std::align_val_t) noexcept {
 void operator delete[](void *p, std::align_val_t a) noexcept { ::operator delete(p, a); }
 void operator delete(void *p, std::size_t, std::align_val_t a) noexcept { ::operator delete(p, a); }
 void operator delete[](void *p, std::size_t, std::align_val_t a) noexcept { ::operator delete(p, a); }
+// The nothrow forms must be replaced as well: sanitizer runtimes intercept them
+// directly instead of forwarding to the replaced throwing forms above.
+void *operator new(std::size_t n, const std::nothrow_t &) noexcept {
+    if (measure_allocations)
+        ++allocations;
+    return std::malloc(n ? n : 1);
+}
+void *operator new[](std::size_t n, const std::nothrow_t &t) noexcept { return ::operator new(n, t); }
+void operator delete(void *p, const std::nothrow_t &) noexcept { std::free(p); }
+void operator delete[](void *p, const std::nothrow_t &) noexcept { std::free(p); }
+void *operator new(std::size_t n, std::align_val_t align, const std::nothrow_t &) noexcept {
+    if (measure_allocations)
+        ++allocations;
+    void *p = nullptr;
+#ifdef _WIN32
+    p = _aligned_malloc(n ? n : 1, static_cast<std::size_t>(align));
+#else
+    if (posix_memalign(&p, static_cast<std::size_t>(align), n ? n : 1))
+        p = nullptr;
+#endif
+    return p;
+}
+void *operator new[](std::size_t n, std::align_val_t a, const std::nothrow_t &t) noexcept {
+    return ::operator new(n, a, t);
+}
+void operator delete(void *p, std::align_val_t a, const std::nothrow_t &) noexcept { ::operator delete(p, a); }
+void operator delete[](void *p, std::align_val_t a, const std::nothrow_t &) noexcept { ::operator delete(p, a); }
 #endif
 
 CYI_COUNTER_DEFINE(Counter, "Counter", "items");
@@ -115,11 +144,40 @@ struct Capture : cyi::TraceVisitor {
     std::vector<cyi::SiteInfo> sites;
     std::vector<cyi::TypeInfo> types;
     std::vector<cyi::QueueInfo> queues;
+    std::vector<cyi::TrackInfo> tracks;
     std::vector<cyi::TraceEvent> events;
     void Site(const cyi::SiteInfo &v) override { sites.push_back(v); }
     void Type(const cyi::TypeInfo &v) override { types.push_back(v); }
     void Queue(const cyi::QueueInfo &v) override { queues.push_back(v); }
+    void Track(const cyi::TrackInfo &v) override { tracks.push_back(v); }
     void Event(const cyi::TraceEvent &v) override { events.push_back(v); }
+    const cyi::SiteInfo *SiteNamed(const std::string &name) const {
+        for (const auto &v : sites)
+            if (v.name == name)
+                return &v;
+        return nullptr;
+    }
+    std::uint64_t TrackNamed(const std::string &name) const {
+        for (const auto &v : tracks)
+            if (v.name == name)
+                return v.id;
+        return 0;
+    }
+    std::vector<cyi::TraceEvent> Scopes(const std::string &name) const {
+        std::vector<cyi::TraceEvent> out;
+        const auto *site = SiteNamed(name);
+        for (const auto &e : events)
+            if (site && e.kind == cyi::Kind::Scope && e.site == site->id)
+                out.push_back(e);
+        return out;
+    }
+    std::vector<cyi::TraceEvent> OfKind(cyi::Kind kind) const {
+        std::vector<cyi::TraceEvent> out;
+        for (const auto &e : events)
+            if (e.kind == kind)
+                out.push_back(e);
+        return out;
+    }
 };
 cyi::Config Config(const char *file = "") {
     cyi::Config c;
@@ -801,6 +859,573 @@ void AuditRegressions() {
         CHECK(!error.empty());
     }
 }
+// ---------------------------------------------------------------------------
+// Runtime sites, explicit scopes and logical tracks.
+std::vector<cyi::ScopeErrorCode> ErrorCodes(const Capture &c) {
+    std::vector<cyi::ScopeErrorCode> out;
+    for (const auto &e : c.events)
+        if (e.kind == cyi::Kind::ScopeError)
+            out.push_back(e.ErrorCode());
+    return out;
+}
+void DynamicSites() {
+    static_assert(cyi::Enabled, "runtime tests require instrumentation");
+    // Created before any session from temporaries: the strings are copied.
+    const auto *update =
+        cyi::MakeSite(std::string("Update"), std::string("game.luau"), 10, std::string("Luau"));
+    CHECK(update && std::string(update->name) == "Update" && std::string(update->file) == "game.luau");
+    CHECK(update->line == 10 && std::string(update->unit).empty());
+    CHECK(cyi::MakeSite("Update", "game.luau", 10, "Luau") == update);
+    CHECK(cyi::MakeSite("Update", "game.luau", 11, "Luau") != update);
+    CHECK(cyi::MakeSite("Update", "game.luau", 10, "AngelScript") != update);
+    CHECK(cyi::MakeSite("Update", "game.luau", 10) != update);
+    CHECK(cyi::MakeSite("") == nullptr);
+    CHECK(cyi::MakeSite(std::string_view("a\0b", 3)) == nullptr);
+    CHECK(cyi::MakeSite("ok", std::string(cyi::MaxSiteText + 1, 'f')) == nullptr);
+    CHECK(cyi::MakeSite(std::string(cyi::MaxSiteText, 'n')) != nullptr);
+    cyi::SiteDesc metric;
+    metric.name = "Script heap";
+    metric.unit = "bytes";
+    metric.category = "Luau";
+    metric.numeric = cyi::NumericType::UInt64;
+    const auto *heap = cyi::MakeSite(metric);
+    CHECK(heap && heap->numeric == cyi::NumericType::UInt64 && std::string(heap->unit) == "bytes");
+    metric.numeric = cyi::NumericType::Double;
+    CHECK(cyi::MakeSite(metric) != heap);
+
+    // Concurrent creation of one key returns one site.
+    std::vector<std::thread> threads;
+    std::atomic<const cyi::Site *> seen[8];
+    for (int i = 0; i < 8; ++i)
+        threads.emplace_back([&seen, i] { seen[i] = cyi::MakeSite("Concurrent", "vm.cpp", 1, "VM"); });
+    for (auto &t : threads)
+        t.join();
+    for (auto &v : seen)
+        CHECK(v.load() && v.load() == seen[0].load());
+
+    cyi::Session s;
+    auto c = Config("dynamic.cytrace");
+    std::string error;
+    CHECK(s.Start(c, error));
+    // Hot reload: recreating the same functions returns the same sites.
+    std::vector<const cyi::Site *> first;
+    for (int reload = 0; reload < 50; ++reload)
+        for (int f = 0; f < 20; ++f) {
+            const auto *site =
+                cyi::MakeSite("fn" + std::to_string(f), "reload.luau", static_cast<std::uint32_t>(f + 1), "Luau");
+            CHECK(site);
+            if (!reload)
+                first.push_back(site);
+            else
+                CHECK(first[static_cast<std::size_t>(f)] == site);
+            auto token = cyi::ScopeBegin(site);
+            cyi::ScopeEnd(token);
+        }
+    { cyi::Scope raii(update); }
+    cyi::Mark(update);
+    cyi::MetricValue(heap, cyi::Kind::Value, cyi::Number::Unsigned(4096));
+    s.Pump();
+    const auto live = s.Read();
+    const auto sites_after_first = live.dynamic_sites;
+    CHECK(live.dynamic_sites >= 27);
+    CHECK(live.dynamic_site_bytes > 0);
+    CHECK(live.rejected_sites >= 3);
+    bool category = false;
+    for (const auto &v : live.latest_scopes)
+        if (v.name == "Update")
+            category = v.category == "Luau";
+    CHECK(category);
+    for (int f = 0; f < 20; ++f)
+        CHECK(cyi::MakeSite("fn" + std::to_string(f), "reload.luau", static_cast<std::uint32_t>(f + 1), "Luau") ==
+              first[static_cast<std::size_t>(f)]);
+    s.Pump();
+    CHECK(s.Read().dynamic_sites == sites_after_first);
+    s.Stop();
+    // Valid after Stop and in a new session.
+    CHECK(std::string(update->name) == "Update" && std::string(first[3]->name) == "fn3");
+    cyi::TraceSummary sum;
+    auto cap = Read(c.file, sum);
+    CHECK(sum.complete && sum.version_minor == 1);
+    const auto *update_info = cap.SiteNamed("Update");
+    CHECK(update_info && update_info->category == "Luau" && update_info->file == "game.luau");
+    CHECK(cap.Scopes("fn7").size() == 50);
+    unsigned fn7 = 0;
+    for (const auto &v : cap.sites)
+        fn7 += v.name == "fn7";
+    CHECK(fn7 == 1);
+    CHECK(cap.SiteNamed("Script heap")->unit == "bytes");
+    CHECK(s.Start(Config(), error));
+    { cyi::Scope again(update); }
+    s.Stop();
+    CHECK(s.Read().latest_scopes.size() == 1 && s.Read().latest_scopes[0].name == "Update");
+
+    // The process-wide limit refuses new keys, never existing ones.
+    cyi::SetDynamicSiteLimit(0);
+    CHECK(cyi::MakeSite("Update", "game.luau", 10, "Luau") == update);
+    CHECK(cyi::MakeSite("Brand new", "limit.luau", 1) == nullptr);
+    cyi::SetDynamicSiteLimit(cyi::DefaultDynamicSiteLimit);
+    CHECK(cyi::MakeSite("Brand new", "limit.luau", 1) != nullptr);
+}
+void ExplicitScopes() {
+    cyi::Session s;
+    auto c = Config("explicit.cytrace");
+    std::string error;
+    // Without a session, tokens are empty and ending them does nothing.
+    const auto *outer = cyi::MakeSite("outer", "vm.cys", 1, "Test");
+    const auto *inner = cyi::MakeSite("inner", "vm.cys", 2, "Test");
+    auto idle = cyi::ScopeBegin(outer);
+    CHECK(idle.generation == 0);
+    cyi::ScopeEnd(idle);
+    CHECK(s.Start(c, error));
+    allocations = 0;
+    locks = 0;
+    measure_allocations = true;
+    auto t1 = cyi::ScopeBegin(outer);
+    {
+        CYI_SCOPE("native");
+        auto t2 = cyi::ScopeBegin(inner);
+        auto t3 = cyi::ScopeBegin(inner);
+        cyi::ScopeEnd(t3);
+        cyi::ScopeEnd(t2);
+    }
+    cyi::ScopeEnd(t1);
+    cyi::ScopeEnd(cyi::ScopeBegin(nullptr));
+    cyi::ScopeEnd(cyi::ScopeToken{});
+    measure_allocations = false;
+    CHECK(allocations == 0);
+    CHECK(locks == 0);
+    // Deeper than the verified depth: nesting still works.
+    std::vector<cyi::ScopeToken> deep;
+    for (int i = 0; i < 100; ++i)
+        deep.push_back(cyi::ScopeBegin(inner));
+    while (!deep.empty()) {
+        cyi::ScopeEnd(deep.back());
+        deep.pop_back();
+    }
+    s.Stop();
+    const auto live = s.Read();
+    CHECK(live.scope_errors == 0 && live.dropped == 0);
+    cyi::TraceSummary sum;
+    auto cap = Read(c.file, sum);
+    CHECK(sum.complete && sum.extended_events == 0);
+    const auto o = cap.Scopes("outer"), n = cap.Scopes("native"), i = cap.Scopes("inner");
+    CHECK(o.size() == 1 && n.size() == 1 && i.size() == 102);
+    CHECK(o[0].depth == 0 && o[0].parent == 0 && o[0].track == 0);
+    CHECK(n[0].depth == 1 && n[0].parent == o[0].scope);
+    CHECK(i[1].depth == 2 && i[1].parent == n[0].scope);
+    CHECK(i[0].depth == 3 && i[0].parent == i[1].scope);
+    CHECK(o[0].timestamp_ns <= n[0].timestamp_ns && n[0].end_ns <= o[0].end_ns);
+    std::uint32_t max_depth = 0;
+    for (const auto &e : i)
+        max_depth = (std::max)(max_depth, e.depth);
+    CHECK(max_depth == 99);
+}
+void ScopeErrors() {
+    cyi::Session s;
+    auto c = Config("errors.cytrace");
+    std::string error;
+    const auto *a = cyi::MakeSite("A", "errors.cys", 1, "Test");
+    const auto *parent = cyi::MakeSite("Parent", "errors.cys", 2, "Test");
+    const auto *child = cyi::MakeSite("Child", "errors.cys", 3, "Test");
+    CHECK(s.Start(c, error));
+    auto first = cyi::ScopeBegin(a);
+    cyi::ScopeEnd(first);
+    cyi::ScopeEnd(first); // duplicate: EndNotCurrent
+    auto p = cyi::ScopeBegin(parent);
+    auto k = cyi::ScopeBegin(child);
+    cyi::ScopeEnd(p); // ancestor: closes the child, UnclosedChildren(1)
+    cyi::ScopeEnd(k); // stale: EndNotCurrent
+    auto after = cyi::ScopeBegin(a);
+    cyi::ScopeEnd(after); // state recovered: depth 0
+    auto mine = cyi::ScopeBegin(a);
+    std::thread([&] { cyi::ScopeEnd(mine); }).join(); // WrongContext
+    cyi::ScopeEnd(mine);
+    {
+        CYI_SCOPE("RAII parent");
+        auto leaked = cyi::ScopeBegin(child);
+        (void)leaked;
+    } // the RAII end closes the leaked explicit child: UnclosedChildren(1)
+    { CYI_SCOPE("RAII after"); }
+    s.Pump();
+    const auto live = s.Read();
+    CHECK(live.scope_errors == 5);
+    CHECK(live.recent_scope_errors.size() == 5);
+    // One pass drains the main thread first, then the helper thread: newest first.
+    CHECK(live.recent_scope_errors[0].code == cyi::ScopeErrorCode::WrongContext);
+    CHECK(live.recent_scope_errors[1].code == cyi::ScopeErrorCode::UnclosedChildren);
+    CHECK(live.recent_scope_errors[1].count == 1);
+    CHECK(!live.recent_scope_errors[0].message.empty());
+    // A token from a previous session is ignored without an error.
+    auto old = cyi::ScopeBegin(a);
+    s.Stop();
+    cyi::TraceSummary sum;
+    auto cap = Read(c.file, sum);
+    CHECK(sum.complete && sum.scope_errors == 5 && sum.dropped == 0);
+    const std::vector<cyi::ScopeErrorCode> expected{
+        cyi::ScopeErrorCode::EndNotCurrent, cyi::ScopeErrorCode::UnclosedChildren,
+        cyi::ScopeErrorCode::EndNotCurrent, cyi::ScopeErrorCode::WrongContext,
+        cyi::ScopeErrorCode::UnclosedChildren};
+    auto codes = ErrorCodes(cap);
+    // Errors from the helper thread are collected from its own ring.
+    std::sort(codes.begin(), codes.end());
+    auto sorted = expected;
+    std::sort(sorted.begin(), sorted.end());
+    CHECK(codes == sorted);
+    for (const auto &e : cap.OfKind(cyi::Kind::ScopeError))
+        CHECK(e.level == cyi::Level::Error && !e.text.empty() && e.site);
+    CHECK(cap.Scopes("A").size() == 3);
+    CHECK(cap.Scopes("Parent").size() == 1 && cap.Scopes("Child").empty());
+    CHECK(cap.Scopes("A")[1].depth == 0 && cap.Scopes("A")[1].parent == 0);
+    const auto raii_after = cap.Scopes("RAII after");
+    CHECK(raii_after.size() == 1 && raii_after[0].depth == 0 && raii_after[0].parent == 0);
+    CHECK(s.Start(Config(), error));
+    cyi::ScopeEnd(old);
+    auto forged = cyi::ScopeBegin(a);
+    forged.identity += 1000; // never crashes: unknown identity
+    cyi::ScopeEnd(forged);
+    cyi::ScopeEnd(cyi::ScopeBegin(a));
+    s.Stop();
+    CHECK(s.Read().scope_errors == 1);
+    CHECK(s.Read().recent_scope_errors[0].code == cyi::ScopeErrorCode::EndNotCurrent);
+}
+void Coroutines() {
+    // Created before the session; suspended on the main thread, resumed on another.
+    auto *co = cyi::TrackCreate("coroutine A");
+    CHECK(co != nullptr);
+    cyi::Session s;
+    auto c = Config("tracks.cytrace");
+    std::string error;
+    CHECK(s.Start(c, error));
+    CYI_THREAD_NAME("Main");
+    const auto *body = cyi::MakeSite("co_body", "co.luau", 3, "Luau");
+    allocations = 0;
+    locks = 0;
+    measure_allocations = true;
+    CHECK(cyi::TrackEnter(co));
+    auto token = cyi::ScopeBegin(body);
+    { CYI_SCOPE("native in coroutine"); }
+    cyi::TrackLeave(co); // suspension: token stays open
+    { CYI_SCOPE("main after leave"); }
+    measure_allocations = false;
+    CHECK(allocations == 0 && locks == 0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    std::atomic<unsigned> worker_result{100};
+    std::thread worker([&] {
+        CYI_THREAD_NAME("Worker");
+        allocations = 0;
+        locks = 0;
+        measure_allocations = true;
+        const bool entered = cyi::TrackEnter(co);
+        { CYI_SCOPE("native after resume"); }
+        cyi::ScopeEnd(token);
+        cyi::TrackLeave(co);
+        measure_allocations = false;
+        worker_result = (entered ? 0u : 1u) + allocations + locks;
+    });
+    worker.join();
+    CHECK(worker_result == 0);
+    s.Pump();
+    const auto live = s.Read();
+    CHECK(live.scope_errors == 0 && live.dropped == 0);
+    CHECK(live.tracks.size() == 1);
+    CHECK(live.tracks[0].name == "coroutine A" && live.tracks[0].runs == 2);
+    CHECK(live.tracks[0].suspended_total_ns >= 20000000u);
+    bool body_seen = false;
+    for (const auto &v : live.latest_scopes)
+        if (v.name == "co_body") {
+            body_seen = true;
+            CHECK(v.track == live.tracks[0].track && v.count == 1);
+            CHECK(v.suspended_total_ns >= 20000000u && v.total_ns >= v.suspended_total_ns);
+            CHECK(v.category == "Luau");
+        }
+    CHECK(body_seen);
+    s.Stop();
+    cyi::TrackDestroy(co);
+    cyi::TraceSummary sum;
+    auto cap = Read(c.file, sum);
+    CHECK(sum.complete && sum.dropped == 0 && sum.scope_errors == 0);
+    const auto track = cap.TrackNamed("coroutine A");
+    CHECK(track != 0 && cap.tracks.size() == 1);
+    const auto bodies = cap.Scopes("co_body");
+    const auto main_after = cap.Scopes("main after leave");
+    const auto native = cap.Scopes("native in coroutine");
+    const auto resumed = cap.Scopes("native after resume");
+    CHECK(bodies.size() == 1 && main_after.size() == 1 && native.size() == 1 && resumed.size() == 1);
+    const auto main_thread = main_after[0].thread;
+    CHECK(main_after[0].track == 0 && main_after[0].depth == 0);
+    CHECK(bodies[0].track == track && bodies[0].thread != main_thread); // ended on the worker
+    CHECK(bodies[0].suspended_ns >= 20000000u);
+    CHECK(bodies[0].end_ns - bodies[0].timestamp_ns >= bodies[0].suspended_ns);
+    CHECK(native[0].track == track && native[0].parent == bodies[0].scope && native[0].depth == 1);
+    CHECK(native[0].thread == main_thread && native[0].suspended_ns == 0);
+    CHECK(resumed[0].track == track && resumed[0].parent == bodies[0].scope && resumed[0].thread != main_thread);
+    const auto runs = cap.OfKind(cyi::Kind::TrackRun);
+    CHECK(runs.size() == 2);
+    CHECK(runs[0].track == track && runs[1].track == track);
+    const auto &first_run = runs[0].thread == main_thread ? runs[0] : runs[1];
+    const auto &second_run = runs[0].thread == main_thread ? runs[1] : runs[0];
+    CHECK(first_run.thread == main_thread && second_run.thread != main_thread);
+    CHECK(second_run.suspended_ns >= 20000000u && first_run.suspended_ns == 0);
+    CHECK(second_run.timestamp_ns >= first_run.end_ns + second_run.suspended_ns - 1000000u);
+}
+void TrackMisuse() {
+    cyi::Session s;
+    auto c = Config("track_errors.cytrace");
+    std::string error;
+    const auto *site = cyi::MakeSite("track work", "misuse.cys", 1, "Test");
+    // Entered before the session: the run is reported from the session origin.
+    auto *pre = cyi::TrackCreate("pre-start");
+    CHECK(cyi::TrackEnter(pre));
+    CHECK(cyi::ScopeBegin(site).generation == 0);
+    CHECK(s.Start(c, error));
+    cyi::ScopeEnd(cyi::ScopeBegin(site));
+    cyi::TrackLeave(pre);
+    cyi::TrackDestroy(pre);
+
+    auto *busy = cyi::TrackCreate("busy");
+    std::atomic<int> stage{0};
+    std::thread holder([&] {
+        cyi::TrackEnter(busy);
+        stage = 1;
+        while (stage.load() != 2)
+            std::this_thread::yield();
+        cyi::TrackLeave(busy); // finalizes the deferred destruction
+        stage = 3;
+    });
+    while (stage.load() != 1)
+        std::this_thread::yield();
+    CHECK(!cyi::TrackEnter(busy)); // TrackBusy
+    cyi::TrackLeave(busy);         // TrackNotCurrent
+    cyi::TrackDestroy(busy);       // deferred: entered on the holder thread
+    stage = 2;
+    holder.join();
+
+    auto *leaky = cyi::TrackCreate("leaky");
+    CHECK(cyi::TrackEnter(leaky));
+    auto open = cyi::ScopeBegin(site);
+    (void)open;
+    cyi::TrackLeave(leaky);
+    cyi::TrackDestroy(leaky); // TrackDestroyedOpen(1)
+
+    auto *outer = cyi::TrackCreate("outer");
+    auto *inner = cyi::TrackCreate("inner");
+    CHECK(cyi::TrackEnter(outer));
+    auto a = cyi::ScopeBegin(site);
+    CHECK(!cyi::TrackEnter(outer)); // re-entrance: TrackBusy
+    CHECK(cyi::TrackEnter(inner));  // a coroutine resuming another one
+    auto b = cyi::ScopeBegin(site);
+    cyi::TrackLeave(inner);
+    cyi::ScopeEnd(a); // back on outer
+    cyi::TrackLeave(outer);
+    CHECK(cyi::TrackEnter(inner));
+    cyi::ScopeEnd(b);
+    cyi::TrackDestroy(inner); // leaves first
+    { CYI_SCOPE("thread again"); }
+    cyi::TrackDestroy(outer);
+    auto *named = cyi::TrackCreate(std::string(254, 'n') + "\xe2\x82\xac"); // 257 bytes
+    CHECK(cyi::TrackEnter(named));
+    cyi::TrackLeave(named);
+    cyi::TrackDestroy(named);
+    cyi::TrackDestroy(nullptr);
+    CHECK(!cyi::TrackEnter(nullptr));
+    cyi::TrackLeave(nullptr);
+    s.Pump();
+    s.Pump();
+    s.Pump();
+    const auto live = s.Read();
+    CHECK(live.scope_errors == 4);
+    CHECK(live.tracks.empty()); // every track was destroyed
+    CHECK(live.retired_tracks == 6);
+    s.Stop();
+    cyi::TraceSummary sum;
+    auto cap = Read(c.file, sum);
+    CHECK(sum.complete && sum.scope_errors == 4);
+    auto codes = ErrorCodes(cap);
+    std::sort(codes.begin(), codes.end());
+    CHECK((codes == std::vector<cyi::ScopeErrorCode>{cyi::ScopeErrorCode::TrackBusy, cyi::ScopeErrorCode::TrackBusy,
+                                                     cyi::ScopeErrorCode::TrackNotCurrent,
+                                                     cyi::ScopeErrorCode::TrackDestroyedOpen}));
+    bool busy_message = false;
+    for (const auto &e : cap.OfKind(cyi::Kind::ScopeError))
+        busy_message |= e.text.find("'busy'") != std::string::npos;
+    CHECK(busy_message);
+    const auto pre_id = cap.TrackNamed("pre-start");
+    bool pre_run = false;
+    for (const auto &e : cap.OfKind(cyi::Kind::TrackRun))
+        if (e.track == pre_id)
+            pre_run = e.timestamp_ns == 0;
+    CHECK(pre_id && pre_run);
+    const auto work = cap.Scopes("track work");
+    CHECK(work.size() == 3); // pre-start, a, b; the leaky scope never ended
+    const auto thread_again = cap.Scopes("thread again");
+    CHECK(thread_again.size() == 1 && thread_again[0].track == 0 && thread_again[0].depth == 0);
+    bool truncated = false;
+    for (const auto &t : cap.tracks)
+        if (t.name.size() > 100) {
+            truncated = t.name.size() <= cyi::MaxTrackName;
+            CHECK(t.name == std::string(254, 'n'));
+        }
+    CHECK(truncated);
+}
+void TrackScheduler() {
+    // Coroutines bounced between worker threads with background collection.
+    cyi::Session s;
+    auto c = Config("scheduler.cytrace");
+    c.background_thread = true;
+    c.events_per_thread = 8192;
+    std::string error;
+    CHECK(s.Start(c, error));
+    constexpr int coroutines = 16, workers = 4, resumes = 100;
+    const auto *body = cyi::MakeSite("scheduled", "scheduler.cys", 1, "Test");
+    const auto *step = cyi::MakeSite("step", "scheduler.cys", 2, "Test");
+    std::vector<cyi::Track *> tracks;
+    std::vector<cyi::ScopeToken> tokens(coroutines);
+    std::vector<std::atomic<int>> turns(coroutines);
+    for (int i = 0; i < coroutines; ++i) {
+        turns[static_cast<std::size_t>(i)].store(0);
+        tracks.push_back(cyi::TrackCreate("co" + std::to_string(i)));
+    }
+    std::vector<std::thread> threads;
+    std::atomic<unsigned> failures{0};
+    for (int w = 0; w < workers; ++w)
+        threads.emplace_back([&, w] {
+            for (int r = 0; r < resumes; ++r)
+                for (int i = 0; i < coroutines; ++i) {
+                    // Resume r of every coroutine runs on worker r % workers.
+                    if (r % workers != w)
+                        continue;
+                    while (turns[static_cast<std::size_t>(i)].load(std::memory_order_acquire) != r)
+                        std::this_thread::yield();
+                    if (!cyi::TrackEnter(tracks[static_cast<std::size_t>(i)]))
+                        ++failures;
+                    if (r == 0)
+                        tokens[static_cast<std::size_t>(i)] = cyi::ScopeBegin(body);
+                    cyi::ScopeEnd(cyi::ScopeBegin(step));
+                    if (r == resumes - 1)
+                        cyi::ScopeEnd(tokens[static_cast<std::size_t>(i)]);
+                    cyi::TrackLeave(tracks[static_cast<std::size_t>(i)]);
+                    turns[static_cast<std::size_t>(i)].store(r + 1, std::memory_order_release);
+                }
+        });
+    for (auto &t : threads)
+        t.join();
+    for (auto *t : tracks)
+        cyi::TrackDestroy(t);
+    s.Stop();
+    const auto live = s.Read();
+    CHECK(failures == 0 && live.scope_errors == 0 && live.dropped == 0);
+    CHECK(live.tracks.empty() && live.retired_tracks == coroutines);
+    bool retired = false;
+    for (const auto &v : live.latest_scopes)
+        if (v.name == "scheduled" && v.track == cyi::RetiredTracks)
+            retired = v.count == coroutines;
+    CHECK(retired);
+    cyi::TraceSummary sum;
+    auto cap = Read(c.file, sum);
+    CHECK(sum.complete && sum.dropped == 0);
+    CHECK(cap.tracks.size() == coroutines);
+    CHECK(cap.Scopes("scheduled").size() == coroutines);
+    CHECK(cap.Scopes("step").size() == coroutines * resumes);
+    CHECK(cap.OfKind(cyi::Kind::TrackRun).size() == coroutines * resumes);
+    for (const auto &e : cap.Scopes("scheduled"))
+        CHECK(e.track && e.suspended_ns > 0 && e.suspended_ns <= e.end_ns - e.timestamp_ns);
+}
+struct ChunkView {
+    std::size_t offset = 0, size = 0; // whole chunk including its 8-byte prefix
+    std::uint16_t type = 0;
+};
+std::vector<ChunkView> Chunks(const std::vector<std::uint8_t> &file) {
+    std::vector<ChunkView> out;
+    std::size_t at = 32;
+    while (at + 8 <= file.size()) {
+        cyi::detail::Cursor prefix(file.data() + at, 8);
+        const auto length = static_cast<std::size_t>(prefix.Get(4));
+        ChunkView v;
+        v.offset = at;
+        v.size = length + 8;
+        v.type = static_cast<std::uint16_t>(file[at + 8] | (file[at + 9] << 8));
+        out.push_back(v);
+        at += v.size;
+    }
+    return out;
+}
+std::vector<std::uint8_t> MakeChunk(const cyi::detail::Buffer &body) {
+    cyi::detail::Buffer prefix;
+    cyi::detail::U32(prefix, static_cast<std::uint32_t>(body.size()));
+    cyi::detail::U32(prefix, cyi::detail::Crc(body.data(), body.size()));
+    prefix.insert(prefix.end(), body.begin(), body.end());
+    return prefix;
+}
+void FormatCompatibility() {
+    // Files with tracks, errors and categories stay readable by the 1.0 reader.
+    for (const char *path : {"tracks.cytrace", "errors.cytrace", "dynamic.cytrace", "track_errors.cytrace"}) {
+        cyi::TraceSummary modern, legacy;
+        auto now = Read(path, modern);
+        Capture old;
+        std::string error;
+        CHECK(cyi::legacy10::ReadTrace(path, old, legacy, error));
+        CHECK(error.empty() && legacy.complete);
+        CHECK(legacy.events == modern.events - modern.extended_events);
+        CHECK(old.sites.size() == now.sites.size() && old.tracks.empty());
+        for (const auto &e : old.events)
+            CHECK(e.kind != cyi::Kind::TrackRun && e.kind != cyi::Kind::ScopeError);
+    }
+    // A 1.0 file (no extension chunks, minor 0) is read by the new reader.
+    auto file = File("basic.cytrace");
+    auto chunks = Chunks(file);
+    CHECK(!chunks.empty() && chunks.back().type == 5 && chunks[chunks.size() - 2].type == 9);
+    auto v10 = file;
+    v10.erase(v10.begin() + static_cast<std::ptrdiff_t>(chunks[chunks.size() - 2].offset),
+              v10.begin() + static_cast<std::ptrdiff_t>(chunks[chunks.size() - 2].offset +
+                                                        chunks[chunks.size() - 2].size));
+    v10[10] = 0;
+    Save("v10.cytrace", v10);
+    cyi::TraceSummary sum;
+    auto old_file = Read("v10.cytrace", sum);
+    CHECK(sum.complete && sum.version_minor == 0 && !old_file.events.empty());
+    // Minor 1 requires matching totals.
+    auto missing = v10;
+    missing[10] = 1;
+    Save("missing_totals.cytrace", missing);
+    Capture cap;
+    std::string error;
+    CHECK(!cyi::ReadTrace("missing_totals.cytrace", cap, sum, error));
+    file = File("tracks.cytrace");
+    chunks = Chunks(file);
+    const auto totals = chunks[chunks.size() - 2];
+    CHECK(totals.type == 9);
+    cyi::detail::Buffer body;
+    cyi::detail::U16(body, 9);
+    cyi::detail::U16(body, 0);
+    cyi::detail::U64(body, 1); // wrong extended event count
+    cyi::detail::U64(body, 0);
+    auto wrong = file;
+    const auto replacement = MakeChunk(body);
+    std::copy(replacement.begin(), replacement.end(), wrong.begin() + static_cast<std::ptrdiff_t>(totals.offset));
+    Save("wrong_totals.cytrace", wrong);
+    CHECK(!cyi::ReadTrace("wrong_totals.cytrace", cap, sum, error));
+    CHECK(error == "Inconsistent .cytrace extension totals");
+    // Truncated before its totals, a 1.1 file is still recoverable.
+    auto truncated = file;
+    truncated.resize(totals.offset + 3);
+    Save("tracks_truncated.cytrace", truncated);
+    Capture partial;
+    CHECK(cyi::ReadTrace("tracks_truncated.cytrace", partial, sum, error));
+    CHECK(!sum.complete && sum.extended_events > 0 && !partial.tracks.empty());
+    // An attribute chunk must follow its site.
+    body.clear();
+    cyi::detail::U16(body, 6);
+    cyi::detail::U16(body, 0);
+    cyi::detail::U64(body, 999);
+    cyi::detail::U32(body, 3);
+    body.insert(body.end(), {'b', 'a', 'd'});
+    auto orphan = File("basic.cytrace");
+    const auto chunk = MakeChunk(body);
+    orphan.insert(orphan.begin() + 32, chunk.begin(), chunk.end());
+    Save("orphan_attributes.cytrace", orphan);
+    CHECK(!cyi::ReadTrace("orphan_attributes.cytrace", cap, sum, error));
+    CHECK(error == "Invalid site attributes");
+}
 } // namespace
 int main() {
     try {
@@ -818,6 +1443,13 @@ int main() {
         InvalidControlAndUnicode();
         SchemaConflict();
         AuditRegressions();
+        DynamicSites();
+        ExplicitScopes();
+        ScopeErrors();
+        Coroutines();
+        TrackMisuse();
+        TrackScheduler();
+        FormatCompatibility();
         std::cout << checks << " checks passed\n";
         return 0;
     } catch (const std::exception &e) {

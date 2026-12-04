@@ -45,11 +45,13 @@ for line in assembly.splitlines():
 baseline = functions.get("CyBenchBaseline")
 if not baseline:
     raise SystemExit("Baseline symbol not found; compare an unstripped x86-64 object file")
-probes = ["CyBenchScope", "CyBenchMarker", "CyBenchCounter", "CyBenchLog"]
+probes = ["CyBenchScope", "CyBenchExplicit", "CyBenchTrackSwitch", "CyBenchMarker",
+          "CyBenchCounter", "CyBenchLog"]
 results = {name: functions.get(name) == baseline for name in probes}
 runtime_references = bool(re.search(r"_ZN3cyi|@cyi@@", symbols))
 raw = args.object.read_bytes()
-metadata = any(text in raw for text in [b"benchmark counter", b"fixed short message"])
+metadata = any(text in raw for text in [b"benchmark counter", b"fixed short message",
+                                         b"bench explicit", b"bench coroutine"])
 print(json.dumps({
     "object": str(args.object), "identical_to_baseline": results,
     "runtime_references": runtime_references, "instrumentation_metadata": metadata,

@@ -22,5 +22,21 @@ int main() {
     CYI_LOG(Warning, missing_symbol(), missing_symbol());
     CYI_EVENT_DATA("custom", Type, cyi::Bytes{nullptr, ++effects});
     CYI_LOG_DATA(Error, "category", missing_symbol(), Type, cyi::Bytes{nullptr, ++effects});
+    // Runtime sites, explicit scopes and tracks compile to no-ops without a runtime link.
+    static_assert(!cyi::Enabled, "instrumentation must be compiled out");
+    static_assert(std::is_empty<cyi::ScopeToken>::value, "an empty token in OFF builds");
+    cyi::SiteDesc desc;
+    desc.name = "dynamic";
+    const cyi::Site *site = cyi::MakeSite("dynamic", "script.luau", 1, "Luau");
+    if (site || cyi::MakeSite(desc))
+        return 100;
+    cyi::SetDynamicSiteLimit(0);
+    const auto token = cyi::ScopeBegin(site);
+    cyi::ScopeEnd(token);
+    cyi::Track *track = cyi::TrackCreate("coroutine");
+    if (track || cyi::TrackEnter(track))
+        return 101;
+    cyi::TrackLeave(track);
+    cyi::TrackDestroy(track);
     return effects;
 }

@@ -11,6 +11,30 @@ bool NeedsSite(Kind k) noexcept {
 bool IsMetricKind(Kind k) noexcept {
     return k == Kind::Value || k == Kind::CounterAdd || k == Kind::CounterSet;
 }
+bool IsExtended(const TraceEvent &e) noexcept {
+    return e.track || e.kind == Kind::TrackRun || e.kind == Kind::ScopeError;
+}
+// Human-readable diagnostic, built by the collector, never on the producer path.
+std::string ScopeErrorText(ScopeErrorCode code, std::uint64_t count, const std::string &site,
+                           const std::string &track) {
+    const std::string scope = "'" + site + "'";
+    const std::string n = std::to_string(count);
+    switch (code) {
+    case ScopeErrorCode::EndNotCurrent:
+        return "Scope end ignored: " + scope + " is not an open scope of this context (duplicate or stale end)";
+    case ScopeErrorCode::UnclosedChildren:
+        return scope + " ended with " + n + " unclosed nested scope(s); they were discarded";
+    case ScopeErrorCode::WrongContext:
+        return "Scope end ignored: " + scope + " was opened on another thread or track";
+    case ScopeErrorCode::TrackBusy:
+        return "TrackEnter refused: track '" + track + "' is already entered";
+    case ScopeErrorCode::TrackNotCurrent:
+        return "TrackLeave refused: track '" + track + "' is not the current track of this thread";
+    case ScopeErrorCode::TrackDestroyedOpen:
+        return "Track '" + track + "' destroyed with " + n + " open scope(s)";
+    }
+    return "Scope error";
+}
 } // namespace
 
 bool Writer::Open(const std::string &path, std::uint64_t origin, std::string &error) {
@@ -28,8 +52,8 @@ bool Writer::Open(const std::string &path, std::uint64_t origin, std::string &er
     }
     out_.write(Magic, 8);
     meta_buf_.clear();
-    U16(meta_buf_, 1);
-    U16(meta_buf_, 0);
+    U16(meta_buf_, VersionMajor);
+    U16(meta_buf_, VersionMinor);
     U32(meta_buf_, 32);
     U64(meta_buf_, origin);
     U64(meta_buf_, 0);
@@ -88,7 +112,8 @@ bool Writer::SiteId(const Site *s, std::uint64_t &out_id, std::string &error) {
     v.line = s->line;
     v.unit = Text(s->unit);
     v.numeric = s->numeric;
-    SiteKey key{v.name, v.file, v.line, v.unit, static_cast<std::uint8_t>(v.numeric)};
+    v.category = Text(DynamicSiteCategory(s));
+    SiteKey key{v.name, v.file, v.line, v.unit, static_cast<std::uint8_t>(v.numeric), v.category};
     auto existing = site_keys_.find(key);
     if (existing != site_keys_.end()) {
         site_ids_.emplace(s, existing->second);
@@ -106,6 +131,12 @@ bool Writer::SiteId(const Site *s, std::uint64_t &out_id, std::string &error) {
     U8(meta_buf_, static_cast<std::uint8_t>(v.numeric));
     if (!Write(Chunk::Site, meta_buf_, error))
         return false;
+    if (!v.category.empty()) {
+        meta_buf_.clear();
+        U64(meta_buf_, v.id);
+        if (!String(meta_buf_, v.category, error) || !Write(Chunk::SiteAttributes, meta_buf_, error))
+            return false;
+    }
     sites_.emplace(v.id, v);
     site_keys_.emplace(std::move(key), v.id);
     site_ids_.emplace(s, v.id);
@@ -181,6 +212,35 @@ bool Writer::QueueId(const GpuQueue *q, std::uint64_t &out_id, std::string &erro
     out_id = id;
     return true;
 }
+bool Writer::DefineTrack(std::uint64_t serial, const std::string &name, std::string &error) {
+    if (!serial || track_ids_.count(serial))
+        return true;
+    TrackInfo info;
+    info.id = ++next_track_;
+    info.name = name;
+    meta_buf_.clear();
+    U64(meta_buf_, info.id);
+    if (!String(meta_buf_, info.name, error) || !Write(Chunk::Track, meta_buf_, error))
+        return false;
+    track_ids_.emplace(serial, info.id);
+    tracks_.emplace(info.id, std::make_pair(serial, std::move(info)));
+    return true;
+}
+std::uint64_t Writer::TrackId(std::uint64_t serial) const noexcept {
+    const auto found = track_ids_.find(serial);
+    return found == track_ids_.end() ? 0 : found->second;
+}
+const TrackInfo *Writer::FindTrack(std::uint64_t id) const noexcept {
+    const auto found = tracks_.find(id);
+    return found == tracks_.end() ? nullptr : &found->second.second;
+}
+void Writer::ForgetTrack(std::uint64_t id) {
+    const auto found = tracks_.find(id);
+    if (found == tracks_.end())
+        return;
+    track_ids_.erase(found->second.first);
+    tracks_.erase(found);
+}
 bool Writer::Convert(const Header &h, const std::uint8_t *bytes, std::uint32_t thread, TraceEvent &e,
                      std::string &error) {
     if (NeedsSite(h.kind) && !h.site) {
@@ -199,10 +259,24 @@ bool Writer::Convert(const Header &h, const std::uint8_t *bytes, std::uint32_t t
         error = "Metric type mismatch";
         return false;
     }
-    std::uint64_t site_id = 0, type_id = 0, queue_id = 0;
+    if ((h.kind == Kind::Scope || h.kind == Kind::TrackRun) && h.end < h.timestamp) {
+        error = "Invalid scope duration";
+        return false;
+    }
+    if (h.kind == Kind::TrackRun && !h.track) {
+        error = "Missing logical track";
+        return false;
+    }
+    std::uint64_t site_id = 0, type_id = 0, queue_id = 0, track_id = 0;
     if (!SiteId(h.site, site_id, error) || !TypeId(h.type, type_id, error) ||
         !QueueId(h.queue, queue_id, error))
         return false;
+    if (h.track) {
+        // The definition was dropped (full ring): keep the file self-consistent.
+        if (!TrackId(h.track) && !DefineTrack(h.track, "Track " + std::to_string(h.track), error))
+            return false;
+        track_id = TrackId(h.track);
+    }
     e.kind = h.kind;
     e.flags = h.flags;
     e.thread = thread;
@@ -223,10 +297,29 @@ bool Writer::Convert(const Header &h, const std::uint8_t *bytes, std::uint32_t t
     e.depth = h.depth;
     e.level = h.level;
     e.value = h.value;
+    e.track = track_id;
+    e.suspended_ns = 0;
     if (h.text_size)
         e.text.assign(reinterpret_cast<const char *>(bytes), h.text_size);
     else
         e.text.clear();
+    if (h.kind == Kind::Scope && h.track) {
+        e.suspended_ns = std::min(h.value.bits, e.end_ns - e.timestamp_ns);
+        e.value = {};
+    } else if (h.kind == Kind::TrackRun) {
+        e.suspended_ns = h.value.bits;
+        e.value = {};
+    } else if (h.kind == Kind::ScopeError) {
+        const auto site = sites_.find(site_id);
+        const auto code = static_cast<ScopeErrorCode>(h.value.bits & 0xffffu);
+        std::string track = e.text;
+        if (track.empty() && track_id)
+            track = FindTrack(track_id)->name;
+        e.text = ScopeErrorText(code, h.value.bits >> 16, site == sites_.end() ? std::string() : site->second.name,
+                                track);
+        e.level = Level::Error;
+        e.value.type = NumericType::UInt64;
+    }
     if (h.payload_size)
         e.payload.assign(bytes + h.text_size, bytes + h.text_size + h.payload_size);
     else
@@ -236,6 +329,7 @@ bool Writer::Convert(const Header &h, const std::uint8_t *bytes, std::uint32_t t
 bool Writer::Event(const TraceEvent &e, std::string &error) {
     if (!enabled_)
         return true;
+    const bool extended = IsExtended(e);
     record_buf_.clear();
     record_buf_.reserve(128 + e.text.size() + e.payload.size());
     U16(record_buf_, static_cast<std::uint16_t>(e.kind));
@@ -259,15 +353,34 @@ bool Writer::Event(const TraceEvent &e, std::string &error) {
         return false;
     U32(record_buf_, static_cast<std::uint32_t>(e.payload.size()));
     record_buf_.insert(record_buf_.end(), e.payload.begin(), e.payload.end());
-    return Write(Chunk::Event, record_buf_, error);
+    if (extended) {
+        U64(record_buf_, e.track);
+        U64(record_buf_, e.suspended_ns);
+    }
+    if (!Write(extended ? Chunk::ExtendedEvent : Chunk::Event, record_buf_, error))
+        return false;
+    if (!enabled_)
+        return true; // the stream just failed; Error() reports it
+    if (!extended)
+        ++basic_events_;
+    else {
+        ++extended_events_;
+        scope_errors_ += e.kind == Kind::ScopeError;
+    }
+    return true;
 }
-void Writer::Finish(std::uint64_t events, std::uint64_t dropped, std::uint64_t oversized, std::uint64_t end) {
+void Writer::Finish(std::uint64_t dropped, std::uint64_t oversized, std::uint64_t end) {
+    std::string ignored;
+    // The 1.0 End chunk counts type-4 events only; 1.1 totals precede it.
     record_buf_.clear();
-    U64(record_buf_, events);
+    U64(record_buf_, extended_events_);
+    U64(record_buf_, scope_errors_);
+    Write(Chunk::ExtensionTotals, record_buf_, ignored);
+    record_buf_.clear();
+    U64(record_buf_, basic_events_);
     U64(record_buf_, dropped);
     U64(record_buf_, oversized);
     U64(record_buf_, end);
-    std::string ignored;
     Write(Chunk::End, record_buf_, ignored);
     Flush();
     if (out_.is_open()) {

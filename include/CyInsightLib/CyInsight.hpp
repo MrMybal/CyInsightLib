@@ -22,6 +22,24 @@ struct ScopeStats {
     std::string name, file;
     std::uint32_t line = 0;
     std::uint64_t count = 0, last_ns = 0, total_ns = 0, min_ns = UINT64_MAX, max_ns = 0;
+    // Logical track scopes: file-local track ID (0 = system thread, RetiredTracks =
+    // merged scopes of destroyed tracks); `thread` is then the last ending thread.
+    // Durations above are wall time; active time = total_ns - suspended_total_ns.
+    std::uint64_t track = 0, suspended_last_ns = 0, suspended_total_ns = 0;
+    std::string category;
+};
+inline constexpr std::uint64_t RetiredTracks = UINT64_MAX;
+struct TrackStats {
+    std::uint64_t track = 0; // file-local ID, the TraceEvent::track value
+    std::string name;
+    std::uint32_t thread = 0; // thread of the last completed run
+    std::uint64_t runs = 0, run_total_ns = 0, suspended_total_ns = 0, last_run_end_ns = 0;
+};
+struct ScopeErrorInfo {
+    ScopeErrorCode code{};
+    std::uint64_t count = 0, site = 0, track = 0, timestamp_ns = 0;
+    std::uint32_t thread = 0;
+    std::string message;
 };
 struct FrameStats {
     std::uint64_t frame = NoFrame, begin_ns = 0, end_ns = 0;
@@ -38,6 +56,11 @@ struct Snapshot {
     std::vector<ScopeStats> latest_scopes, frame_scopes;
     std::vector<FrameStats> frames;
     std::vector<ValueStats> values;
+    std::vector<TrackStats> tracks; // live tracks; destroyed tracks are counted in retired_tracks
+    std::vector<ScopeErrorInfo> recent_scope_errors; // most recent first, bounded
+    std::uint64_t scope_errors = 0, retired_tracks = 0;
+    // Process-wide dynamic site registry (MakeSite), independent of sessions.
+    std::uint64_t dynamic_sites = 0, dynamic_site_bytes = 0, rejected_sites = 0;
     std::string error;
 };
 // One active session per linked runtime. Construction/destruction, Start/Stop and

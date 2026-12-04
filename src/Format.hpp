@@ -20,7 +20,23 @@
 namespace cyi::detail {
 inline constexpr char Magic[8] = {'C', 'Y', 'I', 'T', 'R', '0', '0', '1'};
 inline constexpr std::uint32_t MaxChunk = 16 * 1024 * 1024;
-enum class Chunk : std::uint16_t { Site = 1, Type = 2, Queue = 3, Event = 4, End = 5 };
+inline constexpr std::uint16_t VersionMajor = 1, VersionMinor = 1;
+enum class Chunk : std::uint16_t {
+    Site = 1,
+    Type = 2,
+    Queue = 3,
+    Event = 4,
+    End = 5,
+    SiteAttributes = 6, // 1.1: u64 site, string category
+    Track = 7,          // 1.1: u64 id, string name
+    ExtendedEvent = 8,  // 1.1: event fields, u64 track, u64 suspended_ns
+    ExtensionTotals = 9 // 1.1: u64 extended events, u64 scope errors; precedes End
+};
+// In-memory only kinds, never written as events.
+inline constexpr Kind TrackDefineKind = static_cast<Kind>(0xff01);
+inline constexpr Kind TrackDestroyedKind = static_cast<Kind>(0xff02);
+// Category of a site returned by MakeSite; "" for static sites (runtime only).
+const char *DynamicSiteCategory(const Site *) noexcept;
 using Buffer = std::vector<std::uint8_t>;
 
 inline std::uint64_t RelativeNs(std::uint64_t t, std::uint64_t origin) noexcept {
@@ -133,6 +149,7 @@ struct Header {
     const GpuQueue *queue = nullptr;
     std::uint64_t sequence = 0, timestamp = 0, end = 0, frame = NoFrame, scope = 0, parent = 0,
                   payload_offset = 0;
+    std::uint64_t track = 0; // logical track serial; suspension travels in `value`
     std::uint32_t depth = 0;
     Kind kind{};
     std::uint16_t flags = 0;
@@ -146,17 +163,22 @@ class Writer {
     bool Convert(const Header &, const std::uint8_t *, std::uint32_t thread, TraceEvent &out,
                  std::string &error);
     bool Event(const TraceEvent &, std::string &error);
-    void Finish(std::uint64_t events, std::uint64_t dropped, std::uint64_t oversized, std::uint64_t end);
+    void Finish(std::uint64_t dropped, std::uint64_t oversized, std::uint64_t end);
     void Flush();
     const std::string &Error() const noexcept { return error_; }
     const std::map<std::uint64_t, SiteInfo> &Sites() const noexcept { return sites_; }
+    // Logical tracks are keyed by their process-wide serial in memory.
+    bool DefineTrack(std::uint64_t serial, const std::string &name, std::string &error);
+    std::uint64_t TrackId(std::uint64_t serial) const noexcept;
+    const TrackInfo *FindTrack(std::uint64_t id) const noexcept;
+    void ForgetTrack(std::uint64_t id);
 
   private:
     bool Write(Chunk, const Buffer &, std::string &error);
     bool SiteId(const Site *, std::uint64_t &out_id, std::string &error);
     bool TypeId(const EventType *, std::uint64_t &out_id, std::string &error);
     bool QueueId(const GpuQueue *, std::uint64_t &out_id, std::string &error);
-    using SiteKey = std::tuple<std::string, std::string, std::uint32_t, std::string, std::uint8_t>;
+    using SiteKey = std::tuple<std::string, std::string, std::uint32_t, std::string, std::uint8_t, std::string>;
     std::ofstream out_;
     bool enabled_ = false;
     bool dirty_ = false;
@@ -169,5 +191,8 @@ class Writer {
     std::unordered_map<const GpuQueue *, std::uint64_t> queue_ids_;
     std::map<std::uint64_t, SiteInfo> sites_;
     std::map<std::pair<std::string, std::uint32_t>, TypeInfo> types_;
+    std::unordered_map<std::uint64_t, std::uint64_t> track_ids_; // serial -> file ID
+    std::unordered_map<std::uint64_t, std::pair<std::uint64_t, TrackInfo>> tracks_; // ID -> serial, info
+    std::uint64_t next_track_ = 0, basic_events_ = 0, extended_events_ = 0, scope_errors_ = 0;
 };
 } // namespace cyi::detail
