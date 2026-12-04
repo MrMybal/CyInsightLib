@@ -4,7 +4,7 @@ title: Integrate from GitHub
 description: Share one runtime across your application and libraries.
 section: Guides
 order: 1
-revision: 1
+revision: 2
 parent: welcome
 ---
 
@@ -16,8 +16,7 @@ all their timings. No private copy of the runtime is built inside each module.
 ## Fetch from GitHub {#github}
 
 Requirements: CMake 3.21+, Git, a C++17 compiler and access to
-[MrMybal/CyInsightLib](https://github.com/MrMybal/CyInsightLib). The repository is private; authenticate Git with
-your normal credential manager. Keep credentials out of CMake files and URLs.
+[MrMybal/CyInsightLib](https://github.com/MrMybal/CyInsightLib). Keep credentials out of CMake files and URLs.
 
 Put this block after `project(...)` and before your own `add_subdirectory` calls:
 
@@ -25,7 +24,7 @@ Put this block after `project(...)` and before your own `add_subdirectory` calls
 include(FetchContent)
 FetchContent_Declare(CyInsightLib
     GIT_REPOSITORY https://github.com/MrMybal/CyInsightLib.git
-    GIT_TAG fc67532b4e4d4a848820e537b594ccb003ef3895
+    GIT_TAG v0.1.1
     GIT_SUBMODULES "")
 
 function(provide_cyinsightlib)
@@ -48,7 +47,7 @@ else()
 endif()
 ```
 
-This example pins the [integration revision](https://github.com/MrMybal/CyInsightLib/commit/fc67532b4e4d4a848820e537b594ccb003ef3895) rather
+This example pins the [version 0.1.1](https://github.com/MrMybal/CyInsightLib/tree/v0.1.1) rather
 than following a moving branch. All consumers use the same revision. The
 function scopes `BUILD_SHARED_LIBS` and the library's options so your own
 libraries keep their chosen static/shared policy. CMake downloads one checkout
@@ -201,13 +200,13 @@ For separately built repositories, create one shared installation from GitHub:
 ```sh
 git clone https://github.com/MrMybal/CyInsightLib.git
 cd CyInsightLib
-git checkout fc67532b4e4d4a848820e537b594ccb003ef3895
+git checkout v0.1.1
 cmake -S . -B build/shared -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON
 cmake --build build/shared
 cmake --install build/shared --prefix /path/to/deps/cyinsightlib
 ```
 
-Replace the FetchContent block with `find_package(CyInsightLib 0.1.0 CONFIG REQUIRED)`
+Replace the FetchContent block with `find_package(CyInsightLib 0.1.1 CONFIG REQUIRED)`
 and point `CMAKE_PREFIX_PATH` at that common installation. Keep the same policy
 target and links. Source-based offline builds can use CMake's
 `FETCHCONTENT_SOURCE_DIR_CYINSIGHTLIB` override. These are optional alternatives;

@@ -11,7 +11,7 @@
     </td>
     <td width="300" align="right" valign="top">
       <p><sub>Licence de la bibliothèque</sub><br><a href="https://github.com/MrMybal/CyInsightLib/blob/main/LICENSE"><strong>MIT</strong></a></p>
-      <p><sub>Version</sub><br><a href="https://github.com/MrMybal/CyInsightLib/blob/main/VERSION.fr.md"><strong>0.1.0</strong></a><br><strong>DISTRIBUTION SOURCE</strong></p>
+      <p><sub>Version</sub><br><a href="https://github.com/MrMybal/CyInsightLib/blob/main/VERSION.fr.md"><strong>0.1.1</strong></a><br><strong>DISTRIBUTION SOURCE</strong></p>
       <p><a href="https://github.com/MrMybal/CyInsightLib/archive/refs/heads/main.zip"><strong>Télécharger les sources</strong></a><br><sub>Windows · Linux · Android</sub></p>
     </td>
   </tr>
@@ -24,7 +24,7 @@ bibliothèques. Ajoutez portées, compteurs et logs structurés, collectez des
 traces lisibles dans CyInsights et affichez les temps en direct dans un éditeur
 ou une version de développement.
 
-> **DISTRIBUTION SOURCE · 0.1.0**
+> **DISTRIBUTION SOURCE · 0.1.1**
 >
 > Compilez depuis les sources et choisissez le suivi à la compilation. Consultez
 > les [notes de version et limites](https://github.com/MrMybal/CyInsightLib/blob/main/VERSION.fr.md).

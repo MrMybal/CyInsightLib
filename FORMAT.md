@@ -1,4 +1,4 @@
-# Format .cytrace, version 1.0
+# Format .cytrace, version 1.1
 
 Code et spécification : Copyright (c) 2026 Cyberalien, MIT. Aucun type ou
 protocole Unreal. Le fichier est un flux indépendant de la représentation des
@@ -19,7 +19,7 @@ dictionnaires. Les identifiants d'image conservent leur espace propre ;
 |---|---|---|
 | signature | 8 octets | ASCII `CYITR001` |
 | version majeure | u16 | 1 |
-| version mineure | u16 | 0 |
+| version mineure | u16 | 1 |
 | taille de l'en-tête | u32 | 32, extensions futures incluses |
 | origine monotone | u64 | valeur de `NowNs()` au démarrage |
 | réservé | u64 | 0 |
@@ -133,6 +133,35 @@ Les rejets trop grands/invalides sont inclus dans le total perdu.
 La clôture doit être le dernier chunk, sans octets suivants. Une clôture valide
 signifie que le fichier est fermé proprement, pas que toutes les portées du
 programme se sont terminées ou qu'aucun événement n'a été perdu.
+
+## Extensions de la version 1.1
+
+Les chunks 1 à 5 conservent leur représentation 1.0. Les lecteurs 1.0 ignorent
+les nouveaux chunks ; ils gardent les événements de type 4 mais n'affichent pas
+les événements étendus. Le lecteur 1.1 accepte aussi les fichiers 1.0.
+
+### Type 6 : attributs de site
+
+Dans l'ordre : `u64 site`, `string catégorie`. Complète une définition de type 1.
+
+### Type 7 : piste logique
+
+Dans l'ordre : `u64 id`, `string nom`. Une piste représente un contexte logique,
+par exemple une coroutine, distinct du thread qui l'exécute.
+
+### Type 8 : événement étendu
+
+Les champs du type 4, suivis de `u64 piste`, `u64 temps_suspendu_ns`.
+Le genre 12 représente une exécution de piste (entrée à sortie) ; le genre 13
+signale une erreur de portée ou de piste. Le bit de flags 2 indique un temps de
+suspension inconnu. Pour une portée, le temps suspendu est inclus dans la durée
+murale ; pour une exécution de piste, il décrit la suspension précédente.
+
+### Type 9 : totaux des extensions
+
+Dans l'ordre : `u64 nombre_événements_étendus`, `u64 erreurs_de_portée`.
+Ce chunk précède la clôture de type 5. Le compteur de cette clôture reste limité
+aux événements de type 4 ; le lecteur 1.1 y ajoute le total du type 8.
 
 ## Validation et récupération
 

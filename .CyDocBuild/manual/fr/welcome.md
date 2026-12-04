@@ -4,13 +4,19 @@ title: CyInsightLib
 description: Instrumenter vos bibliothèques et applications C++ avec un collecteur partagé.
 section: Guides
 order: 0
-sourceRevision: 1
+sourceRevision: 2
 ---
 
 CyInsightLib est une bibliothèque d'instrumentation C++17 sous MIT. Ajoutez
 des portées, compteurs, valeurs, images, noms de threads, zones GPU chronométrées
 par l'appelant et logs catégorisés. Une session d'application collecte tous
 les modules liés dans un fichier `.cytrace`, des statistiques en direct ou les deux.
+
+La version **0.1.1** ajoute les sites dynamiques, portées explicites et pistes
+logiques pour fonctions de scripts, coroutines et fibres. Préparez les sites avec
+`cyi::MakeSite` et les pistes avec `cyi::TrackCreate` hors du chemin d'émission :
+cette préparation peut allouer ou verrouiller. Consultez les [notes de version](https://github.com/MrMybal/CyInsightLib/blob/main/VERSION.fr.md)
+et l'[exemple de VM de script](https://github.com/MrMybal/CyInsightLib/blob/main/examples/ScriptVm.cpp).
 
 ## Commencer avec votre projet {#start}
 

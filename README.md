@@ -11,7 +11,7 @@
     </td>
     <td width="300" align="right" valign="top">
       <p><sub>Library license</sub><br><a href="https://github.com/MrMybal/CyInsightLib/blob/main/LICENSE"><strong>MIT</strong></a></p>
-      <p><sub>Version</sub><br><a href="https://github.com/MrMybal/CyInsightLib/blob/main/VERSION.md"><strong>0.1.0</strong></a><br><strong>SOURCE DISTRIBUTION</strong></p>
+      <p><sub>Version</sub><br><a href="https://github.com/MrMybal/CyInsightLib/blob/main/VERSION.md"><strong>0.1.1</strong></a><br><strong>SOURCE DISTRIBUTION</strong></p>
       <p><a href="https://github.com/MrMybal/CyInsightLib/archive/refs/heads/main.zip"><strong>Download source</strong></a><br><sub>Windows · Linux · Android</sub></p>
     </td>
   </tr>
@@ -23,7 +23,7 @@ An MIT C++17 instrumentation library for your applications and libraries. Add
 timing scopes, counters and structured logs, collect readable traces in
 CyInsights and display live timing statistics in an editor or development build.
 
-> **SOURCE DISTRIBUTION · 0.1.0**
+> **SOURCE DISTRIBUTION · 0.1.1**
 >
 > Build from source and choose instrumentation at compile time. See the
 > [version notes and limitations](https://github.com/MrMybal/CyInsightLib/blob/main/VERSION.md).

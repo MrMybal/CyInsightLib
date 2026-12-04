@@ -4,13 +4,19 @@ title: CyInsightLib
 description: Instrument your C++ libraries and applications with one shared collector.
 section: Guides
 order: 0
-revision: 1
+revision: 2
 ---
 
 CyInsightLib is an MIT C++17 instrumentation library. Add scopes, counters,
 values, frame marks, thread names, caller-timed GPU zones and categorized logs.
 One application session collects every linked module into a `.cytrace` file,
 live statistics, or both.
+
+Version **0.1.1** adds runtime sites, explicit scopes and logical tracks for
+script functions, coroutines and fibers. Prepare sites with `cyi::MakeSite` and
+tracks with `cyi::TrackCreate` outside the emission path: this setup can allocate
+or lock. See the [version notes](https://github.com/MrMybal/CyInsightLib/blob/main/VERSION.md)
+and [script VM example](https://github.com/MrMybal/CyInsightLib/blob/main/examples/ScriptVm.cpp).
 
 ## Start with your project {#start}
 
